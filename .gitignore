@@ -1,0 +1,19 @@
+# Dependencies & build artifacts
+node_modules/
+dist/
+src-tauri/target/
+
+# Secrets & local runtime state
+.env
+*.db
+*.sqlite
+aegis_allowlist.json
+
+# Large local models / binaries
+models/
+bin/
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/

@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>A.E.G.I.S. // AUTONOMOUS EXECUTIVE GUARDRAIL</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=Orbitron:wght@500;700&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="/src/styles/hud.css" />
+  </head>
+  <body>
+    <div id="hologram-stage" aria-label="A.E.G.I.S. 3D Holographic Core"></div>
+
+    <div class="vignette-overlay" aria-hidden="true"></div>
+
+    <main class="hud-layer" id="hud-layer">
+      <!-- 45-degree Tactical Corner Brackets -->
+      <div class="corner-bracket corner-tl" aria-hidden="true"></div>
+      <div class="corner-bracket corner-tr" aria-hidden="true"></div>
+      <div class="corner-bracket corner-bl" aria-hidden="true"></div>
+      <div class="corner-bracket corner-br" aria-hidden="true"></div>
+
+      <!-- Top-Left Module: Identity + Live Rust Telemetry -->
+      <section class="hud-panel panel-tl chamfer-panel" aria-label="System Telemetry">
+        <header class="panel-header">
+          <span class="status-dot" id="core-status-dot"></span>
+          <h1 class="hud-title">A.E.G.I.S. // AUTONOMOUS EXECUTIVE GUARDRAIL</h1>
+        </header>
+
+        <div class="telemetry-grid">
+          <div class="metric-row">
+            <div class="metric-label-group">
+              <span class="metric-label">CPU LOAD</span>
+              <span class="metric-value" id="cpu-value">00.0%</span>
+            </div>
+            <div class="bar-track">
+              <div class="bar-fill" id="cpu-bar" style="width: 0%"></div>
+            </div>
+          </div>
+
+          <div class="metric-row">
+            <div class="metric-label-group">
+              <span class="metric-label">MEMORY ALLOC</span>
+              <span class="metric-value" id="ram-value">0.0 / 0.0 GB</span>
+            </div>
+            <div class="bar-track">
+              <div class="bar-fill" id="ram-bar" style="width: 0%"></div>
+            </div>
+          </div>
+
+          <div class="telemetry-meta">
+            <div class="meta-chip">
+              <span class="meta-key">PROCS</span>
+              <span class="meta-val" id="proc-value">---</span>
+            </div>
+            <div class="guardrail-badge" id="guardrail-badge">
+              ALLOWLIST: ACTIVE
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Top-Right Module: Brain Routing & Acoustic Controls -->
+      <section class="hud-panel panel-tr chamfer-panel" aria-label="Brain Routing and Audio Controls">
+        <header class="panel-header">
+          <span class="panel-tag">NEURAL ROUTING</span>
+          <span class="panel-sub" id="mode-indicator">LOCAL_CORE</span>
+        </header>
+
+        <div class="control-stack">
+          <div class="route-switch" role="group" aria-label="Brain Mode Switch">
+            <button
+              type="button"
+              class="hud-btn active"
+              id="btn-local-core"
+              data-mode="LOCAL_CORE"
+            >
+              [ LOCAL CORE ]
+            </button>
+            <button
+              type="button"
+              class="hud-btn"
+              id="btn-cloud-uplink"
+              data-mode="CLOUD_UPLINK"
+            >
+              [ CLOUD UPLINK ]
+            </button>
+          </div>
+
+          <div class="audio-row voice-control-bar">
+            <button type="button" class="hud-btn active" id="btn-mic-armed">
+              [ MIC: ARMED ]
+            </button>
+            <button type="button" class="hud-btn active" id="btn-voice-toggle">
+              [ VOICE: ON ]
+            </button>
+          </div>
+
+          <div class="audio-row">
+            <button type="button" class="hud-btn hud-btn-wide active" id="btn-vision-toggle">
+              [ VISION: READY ]
+            </button>
+          </div>
+
+          <div class="audio-row">
+            <button type="button" class="hud-btn hud-btn-wide" id="btn-mic-toggle">
+              [ FFT: PROCEDURAL ]
+            </button>
+            <span class="acoustic-meter" id="acoustic-meter">AMP 0.00</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- Bottom-Center Module: Chamfered Command Console -->
+      <section class="hud-panel panel-bc chamfer-console" aria-label="Command Console">
+        <div class="console-header">
+          <span class="console-label">EXECUTIVE DIRECTIVE CONSOLE</span>
+          <span class="console-hint">ALT+SPACE / CLICK CORE TO LISTEN // F11 FULLSCREEN</span>
+        </div>
+
+        <div class="voice-transcript-bar" id="voice-transcript-bar">
+          &gt; VOICE.IN: <span id="voice-transcript-text">STANDBY ("HEY AEGIS" OR ALT+SPACE)</span>
+        </div>
+
+        <div class="console-log" id="console-log" aria-live="polite"></div>
+
+        <form class="console-input-row" id="command-form" autocomplete="off">
+          <span class="prompt-glyph">&gt;</span>
+          <input
+            type="text"
+            id="command-input"
+            class="command-input"
+            placeholder="ENTER DIRECTIVE (E.G. WORK MODE, ANALYZE MY SCREEN, STATUS)..."
+            spellcheck="false"
+          />
+          <button type="button" class="hud-btn vision-btn" id="btn-analyze-screen">
+            [ ANALYZE SCREEN ]
+          </button>
+          <button type="submit" class="hud-btn execute-btn">[ EXEC ]</button>
+        </form>
+      </section>
+    </main>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
