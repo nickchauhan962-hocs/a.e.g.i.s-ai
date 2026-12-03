@@ -17,6 +17,10 @@ export class AcousticAnalyzer {
   private ttsSpeaking = false;
   private ttsAmplitude = 0;
 
+  private externalAnalyser: AnalyserNode | null = null;
+  private externalFreqData: Uint8Array<ArrayBuffer> | null = null;
+  private liveMicRms = 0;
+
   private smoothBass = 0;
   private smoothMid = 0;
   private smoothTreble = 0;
@@ -25,6 +29,19 @@ export class AcousticAnalyzer {
   public setTtsAmplitude(amplitude: number, speaking: boolean): void {
     this.ttsSpeaking = speaking;
     this.ttsAmplitude = Math.max(0, Math.min(1, amplitude));
+  }
+
+  public setExternalOutputAnalyser(analyser: AnalyserNode | null): void {
+    this.externalAnalyser = analyser;
+    if (analyser) {
+      this.externalFreqData = new Uint8Array(new ArrayBuffer(analyser.frequencyBinCount));
+    } else {
+      this.externalFreqData = null;
+    }
+  }
+
+  public setLiveMicRms(rms: number): void {
+    this.liveMicRms = Math.max(0, Math.min(1, rms * 3.2));
   }
 
   public async enableMic(): Promise<boolean> {
@@ -98,6 +115,38 @@ export class AcousticAnalyzer {
   }
 
   public getMetrics(): AcousticMetrics {
+    if (this.externalAnalyser && this.externalFreqData) {
+      this.externalAnalyser.getByteFrequencyData(this.externalFreqData);
+      const bins = this.externalFreqData.length;
+      const bassEnd = Math.max(1, Math.floor(bins * 0.14));
+      const midEnd = Math.max(bassEnd + 1, Math.floor(bins * 0.48));
+
+      const rawBass = this.averageRange(this.externalFreqData, 0, bassEnd) / 255;
+      const rawMid = this.averageRange(this.externalFreqData, bassEnd, midEnd) / 255;
+      const rawTreble = this.averageRange(this.externalFreqData, midEnd, bins) / 255;
+      const rawOverall = rawBass * 0.45 + rawMid * 0.35 + rawTreble * 0.2;
+
+      if (rawOverall > 0.015 || this.liveMicRms > 0.015) {
+        const combinedBass = Math.max(rawBass, this.liveMicRms * 0.85);
+        const combinedMid = Math.max(rawMid, this.liveMicRms * 0.7);
+        const combinedTreble = Math.max(rawTreble, this.liveMicRms * 0.45);
+        const combinedOverall = Math.max(rawOverall, this.liveMicRms * 0.75);
+
+        this.smoothBass = this.lerp(this.smoothBass, combinedBass, 0.34);
+        this.smoothMid = this.lerp(this.smoothMid, combinedMid, 0.32);
+        this.smoothTreble = this.lerp(this.smoothTreble, combinedTreble, 0.28);
+        this.smoothOverall = this.lerp(this.smoothOverall, combinedOverall, 0.32);
+
+        return {
+          bass: this.smoothBass,
+          mid: this.smoothMid,
+          treble: this.smoothTreble,
+          overallAmplitude: this.smoothOverall,
+          source: rawOverall > 0.015 ? "tts" : "microphone",
+        };
+      }
+    }
+
     if (this.ttsSpeaking && this.ttsAmplitude > 0.01) {
       const t = performance.now() * 0.001;
       const rawBass = Math.min(1, this.ttsAmplitude * (0.85 + 0.2 * Math.sin(t * 9.0)));

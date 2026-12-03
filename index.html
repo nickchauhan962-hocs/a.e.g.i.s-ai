@@ -64,11 +64,23 @@
         </div>
       </section>
 
-      <!-- Top-Right Module: Brain Routing & Acoustic Controls -->
+      <!-- Top-Right Module: Compact Neural Routing + Gear Settings -->
       <section class="hud-panel panel-tr chamfer-panel" aria-label="Brain Routing and Audio Controls">
         <header class="panel-header">
           <span class="panel-tag">NEURAL ROUTING</span>
           <span class="panel-sub" id="mode-indicator">LOCAL_CORE</span>
+          <button
+            type="button"
+            class="gear-btn"
+            id="btn-settings-toggle"
+            title="System &amp; Audio Settings"
+            aria-label="Open Settings"
+          >
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="3" />
+              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.79 1.01 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z" />
+            </svg>
+          </button>
         </header>
 
         <div class="control-stack">
@@ -91,58 +103,78 @@
             </button>
           </div>
 
-          <div class="audio-row voice-control-bar">
-            <button type="button" class="hud-btn active" id="btn-mic-armed">
-              [ MIC: ARMED ]
-            </button>
-            <button type="button" class="hud-btn active" id="btn-voice-toggle">
-              [ VOICE: ON ]
-            </button>
-          </div>
-
           <div class="audio-row">
-            <button type="button" class="hud-btn hud-btn-wide active" id="btn-vision-toggle">
-              [ VISION: READY ]
-            </button>
-          </div>
-
-          <div class="audio-row">
-            <button type="button" class="hud-btn hud-btn-wide" id="btn-mic-toggle">
-              [ FFT: PROCEDURAL ]
+            <button type="button" class="hud-btn hud-btn-wide" id="btn-live-link">
+              [ LIVE LINK: OFFLINE ]
             </button>
             <span class="acoustic-meter" id="acoustic-meter">AMP 0.00</span>
           </div>
         </div>
       </section>
 
-      <!-- Bottom-Center Module: Chamfered Command Console -->
-      <section class="hud-panel panel-bc chamfer-console" aria-label="Command Console">
-        <div class="console-header">
-          <span class="console-label">EXECUTIVE DIRECTIVE CONSOLE</span>
-          <span class="console-hint">ALT+SPACE / CLICK CORE TO LISTEN // F11 FULLSCREEN</span>
+      <!-- Bundled Settings Drawer (toggled via gear button) -->
+      <div class="hud-modal-backdrop hidden" id="settings-modal" role="dialog" aria-modal="true" aria-label="A.E.G.I.S. System Settings">
+        <div class="hud-modal chamfer-panel settings-modal">
+          <div class="panel-header">
+            <span class="status-dot"></span>
+            <span class="panel-tag">SYSTEM &amp; ACOUSTIC SETTINGS</span>
+            <button type="button" class="gear-btn" id="btn-close-settings" aria-label="Close Settings">✕</button>
+          </div>
+
+          <div class="settings-grid">
+            <button type="button" class="hud-btn active" id="btn-mic-armed">
+              [ MIC: ARMED ]
+            </button>
+            <select id="voice-select" class="hud-select" aria-label="Gemini Voice">
+              <option value="Charon" selected>VOICE: CHARON</option>
+              <option value="Fenrir">VOICE: FENRIR</option>
+              <option value="Puck">VOICE: PUCK</option>
+              <option value="Kore">VOICE: KORE</option>
+            </select>
+
+            <button type="button" class="hud-btn active" id="btn-voice-toggle">
+              [ AUDIO: ON ]
+            </button>
+            <button type="button" class="hud-btn active" id="btn-vision-toggle">
+              [ VISION: READY ]
+            </button>
+
+            <button type="button" class="hud-btn" id="btn-mic-toggle">
+              [ FFT: PROCEDURAL ]
+            </button>
+            <button type="button" class="hud-btn" id="btn-set-gemini-key">
+              [ SET GEMINI KEY ]
+            </button>
+          </div>
         </div>
+      </div>
 
-        <div class="voice-transcript-bar" id="voice-transcript-bar">
-          &gt; VOICE.IN: <span id="voice-transcript-text">STANDBY ("HEY AEGIS" OR ALT+SPACE)</span>
-        </div>
+      <!-- Minimal borderless floating status caption (no dialog box) -->
+      <div class="floating-caption" id="floating-caption" aria-live="polite"></div>
 
-        <div class="console-log" id="console-log" aria-live="polite"></div>
-
-        <form class="console-input-row" id="command-form" autocomplete="off">
-          <span class="prompt-glyph">&gt;</span>
+      <!-- Chamfered Gemini API Key Modal -->
+      <div class="hud-modal-backdrop hidden" id="gemini-key-modal" role="dialog" aria-modal="true" aria-label="Gemini Live API Key">
+        <div class="hud-modal chamfer-panel">
+          <div class="panel-header">
+            <span class="status-dot"></span>
+            <span class="panel-tag">GEMINI LIVE UPLINK KEY</span>
+          </div>
+          <p class="modal-desc">
+            ENTER YOUR GOOGLE GEMINI API KEY FOR REAL-TIME BIDIRECTIONAL VOICE STREAMING (STORED LOCALLY IN BROWSER STORAGE).
+          </p>
           <input
-            type="text"
-            id="command-input"
-            class="command-input"
-            placeholder="ENTER DIRECTIVE (E.G. WORK MODE, ANALYZE MY SCREEN, STATUS)..."
-            spellcheck="false"
+            type="password"
+            id="gemini-key-input"
+            class="command-input modal-input"
+            placeholder="AIza..."
+            autocomplete="off"
           />
-          <button type="button" class="hud-btn vision-btn" id="btn-analyze-screen">
-            [ ANALYZE SCREEN ]
-          </button>
-          <button type="submit" class="hud-btn execute-btn">[ EXEC ]</button>
-        </form>
-      </section>
+          <div class="modal-actions">
+            <button type="button" class="hud-btn" id="btn-cancel-gemini-key">[ CANCEL ]</button>
+            <button type="button" class="hud-btn active" id="btn-save-gemini-key">[ SAVE &amp; ARM ]</button>
+          </div>
+        </div>
+      </div>
     </main>
 
     <script type="module" src="/src/main.ts"></script>

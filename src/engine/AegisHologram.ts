@@ -141,7 +141,7 @@ export class AegisHologram {
     this.scene.fog = new THREE.FogExp2(0x020408, 0.045);
 
     this.camera = new THREE.PerspectiveCamera(45, width / height, 0.1, 100);
-    this.camera.position.set(0, 0, 8.2);
+    this.camera.position.set(0, 0, 8.4);
 
     this.renderer = new THREE.WebGLRenderer({
       antialias: true,
