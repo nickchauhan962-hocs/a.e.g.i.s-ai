@@ -2,9 +2,9 @@ import { InferenceClient } from "@huggingface/inference";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import {
   authenticateRequest,
+  buildLogoutCookieHeader,
   buildSessionCookieHeader,
   loadAuthConfig,
-  SESSION_COOKIE_NAME,
   signSessionToken,
   verifyPasscode,
   type AuthConfig,
@@ -44,6 +44,9 @@ function sendJson(
   res.statusCode = statusCode;
   res.setHeader("Content-Type", "application/json; charset=utf-8");
   res.setHeader("Cache-Control", "no-store");
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("X-Frame-Options", "DENY");
+  res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
   for (const [k, v] of Object.entries(extraHeaders)) {
     res.setHeader(k, v);
   }
@@ -87,7 +90,7 @@ async function streamOpenAiCompatible(
       model,
       messages,
       stream: true,
-      max_tokens: 180,
+      max_tokens: 350,
       temperature: 0.7,
       ...(model.includes("gpt-oss") ? { reasoning_effort: "low" } : {}),
     }),
@@ -143,6 +146,7 @@ export function createAegisApiHandler(options: AegisServerOptions = {}) {
 
   const geminiRateMap = new Map<string, number[]>();
   const apiRateMap = new Map<string, number[]>();
+  const loginRateMap = new Map<string, number[]>();
 
   function isRateLimited(
     map: Map<string, number[]>,
@@ -164,12 +168,18 @@ export function createAegisApiHandler(options: AegisServerOptions = {}) {
   function isAllowedOrigin(req: IncomingMessage): boolean {
     const origin = req.headers.origin;
     if (!origin) return true;
-    const allowedConfigured = (env.AEGIS_ALLOWED_ORIGIN || "").trim();
-    if (allowedConfigured && origin === allowedConfigured) return true;
-    return (
-      origin.startsWith("http://localhost:") ||
-      origin.startsWith("http://127.0.0.1:")
-    );
+    const allowedList = (env.AEGIS_ALLOWED_ORIGIN || "")
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (allowedList.includes(origin)) return true;
+    if (!authConfig.isProduction) {
+      return (
+        origin.startsWith("http://localhost:") ||
+        origin.startsWith("http://127.0.0.1:")
+      );
+    }
+    return false;
   }
 
   async function resolveUser(
@@ -217,6 +227,7 @@ export function createAegisApiHandler(options: AegisServerOptions = {}) {
     const originHeader = req.headers.origin;
     if (originHeader) {
       res.setHeader("Access-Control-Allow-Origin", originHeader);
+      res.setHeader("Vary", "Origin");
       res.setHeader("Access-Control-Allow-Credentials", "true");
       res.setHeader(
         "Access-Control-Allow-Headers",
@@ -280,6 +291,15 @@ export function createAegisApiHandler(options: AegisServerOptions = {}) {
 
     // Auth: sign in (Passcode or Supabase email/password) -> HttpOnly cookie
     if (pathname === "/api/auth/login" && req.method === "POST") {
+      if (isRateLimited(loginRateMap, clientIp, 60_000, 10)) {
+        sendJson(
+          res,
+          429,
+          { error: "Too many login attempts. Try again in 60 seconds." },
+          { "Retry-After": "60" }
+        );
+        return true;
+      }
       try {
         const raw = (await readBodyBuffer(req, 32 * 1024)).toString("utf-8");
         const body = JSON.parse(raw || "{}") as {
@@ -358,10 +378,11 @@ export function createAegisApiHandler(options: AegisServerOptions = {}) {
             access_token?: string;
             user?: { id?: string; email?: string };
             error_description?: string;
+            msg?: string;
           };
           if (!resp.ok || !data.access_token || !data.user?.id) {
             sendJson(res, 401, {
-              error: data.error_description || "Invalid email or password",
+              error: data.error_description || data.msg || "Invalid email or password",
             });
             return true;
           }
@@ -411,10 +432,10 @@ export function createAegisApiHandler(options: AegisServerOptions = {}) {
     }
 
     if (pathname === "/api/auth/logout" && req.method === "POST") {
-      res.setHeader(
-        "Set-Cookie",
-        `${SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0`
-      );
+      const isSecure =
+        req.headers["x-forwarded-proto"] === "https" ||
+        authConfig.isProduction;
+      res.setHeader("Set-Cookie", buildLogoutCookieHeader(isSecure));
       sendJson(res, 200, { authenticated: false });
       return true;
     }
@@ -490,6 +511,7 @@ export function createAegisApiHandler(options: AegisServerOptions = {}) {
               "Content-Type": "application/json",
               "x-goog-api-key": geminiKey,
             },
+            signal: AbortSignal.timeout(10000),
             body: JSON.stringify({
               uses: 1,
               expireTime: new Date(now + 30 * 60 * 1000).toISOString(),
@@ -519,9 +541,11 @@ export function createAegisApiHandler(options: AegisServerOptions = {}) {
           "gemini-3.8-live";
         sendJson(res, 200, { token: data.name, model });
       } catch (err: unknown) {
+        console.error("[A.E.G.I.S. /api/gemini-token]", err);
         sendJson(res, 500, {
-          error:
-            err instanceof Error
+          error: authConfig.isProduction
+            ? "Internal server error"
+            : err instanceof Error
               ? err.message
               : "Gemini ephemeral token error",
         });
@@ -769,16 +793,20 @@ export function createAegisApiHandler(options: AegisServerOptions = {}) {
         return true;
       }
       if (req.method === "POST") {
-        const raw = (await readBodyBuffer(req, 64 * 1024)).toString("utf-8");
-        const entry = JSON.parse(raw || "{}") as Partial<CloudAuditEntry>;
-        await repo.appendAudit(user.id, {
-          timestamp: new Date().toISOString(),
-          directive: String(entry.directive || "").slice(0, 240),
-          routeTier: String(entry.routeTier || "CLOUD_CORE"),
-          actionResolved: String(entry.actionResolved || "ACTION"),
-          status: String(entry.status || "RECORDED"),
-        });
-        sendJson(res, 200, { ok: true });
+        try {
+          const raw = (await readBodyBuffer(req, 64 * 1024)).toString("utf-8");
+          const entry = JSON.parse(raw || "{}") as Partial<CloudAuditEntry>;
+          await repo.appendAudit(user.id, {
+            timestamp: new Date().toISOString(),
+            directive: String(entry.directive || "").slice(0, 240),
+            routeTier: String(entry.routeTier || "CLOUD_CORE"),
+            actionResolved: String(entry.actionResolved || "ACTION"),
+            status: String(entry.status || "RECORDED"),
+          });
+          sendJson(res, 200, { ok: true });
+        } catch {
+          sendJson(res, 400, { error: "Invalid audit payload" });
+        }
         return true;
       }
     }
@@ -801,6 +829,7 @@ export function createAegisApiHandler(options: AegisServerOptions = {}) {
           const upstream = await fetch("https://api.tavily.com/search", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
+            signal: AbortSignal.timeout(12000),
             body: JSON.stringify({
               api_key: tavilyKey,
               query: cleanQuery,
@@ -820,6 +849,7 @@ export function createAegisApiHandler(options: AegisServerOptions = {}) {
           sendJson(res, 200, {
             provider: "tavily",
             query: cleanQuery,
+            retrievedAt: new Date().toISOString(),
             results: (data.results || []).map((r) => ({
               title: r.title || "",
               url: r.url || "",
@@ -837,6 +867,7 @@ export function createAegisApiHandler(options: AegisServerOptions = {}) {
                 Accept: "application/json",
                 "X-Subscription-Token": braveKey,
               },
+              signal: AbortSignal.timeout(12000),
             }
           );
           if (!upstream.ok) {
@@ -857,6 +888,7 @@ export function createAegisApiHandler(options: AegisServerOptions = {}) {
           sendJson(res, 200, {
             provider: "brave",
             query: cleanQuery,
+            retrievedAt: new Date().toISOString(),
             results: (data.web?.results || []).map((r) => ({
               title: r.title || "",
               url: r.url || "",
@@ -915,6 +947,7 @@ export function createAegisApiHandler(options: AegisServerOptions = {}) {
           {
             method: "POST",
             headers: { Authorization: `Bearer ${groqKey}` },
+            signal: AbortSignal.timeout(15000),
             body: form,
           }
         );
@@ -969,6 +1002,7 @@ export function createAegisApiHandler(options: AegisServerOptions = {}) {
               "Content-Type": "application/json",
               Authorization: `Bearer ${groqKey}`,
             },
+            signal: AbortSignal.timeout(15000),
             body: JSON.stringify({
               model: "canopylabs/orpheus-v1-english",
               input: cleanText,

@@ -355,3 +355,169 @@ test("AegisIntelligenceCore wraps web research snippets in untrusted_web_results
   assert.doesNotMatch(outcome.context.formattedContext, /<script>/);
   assert.doesNotMatch(outcome.context.formattedContext, /<evil>/);
 });
+
+test("Security hardening: login rate limiting, malformed cookies, and production CORS", async () => {
+  const { loadAuthConfig } = await import("../server/auth.ts");
+  assert.throws(
+    () =>
+      loadAuthConfig({
+        NODE_ENV: "production",
+        SUPABASE_URL: "https://example.supabase.co",
+        AEGIS_OWNER_PASSCODE: "secret",
+      }),
+    /PRODUCTION_AUTH_UNCONFIGURED/
+  );
+
+  const handler = createAegisApiHandler({
+    env: {
+      NODE_ENV: "production",
+      AEGIS_AUTH_SECRET: "prod-secret-key-at-least-32-chars!!",
+      AEGIS_OWNER_PASSCODE: "pass-123",
+      AEGIS_ALLOWED_ORIGIN: "https://aegis.example.com",
+      AEGIS_ALLOW_JSON_STORE_IN_PROD: "true",
+    },
+    repo: new JsonFileCloudRepository(
+      fs.mkdtempSync(path.join(os.tmpdir(), "aegis-sec-test-"))
+    ),
+  });
+
+  const server = http.createServer(async (req, res) => {
+    await handler(req, res);
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    // Production CORS rejects localhost when not in AEGIS_ALLOWED_ORIGIN
+    const badOrigin = await fetch(`${baseUrl}/api/health`, {
+      headers: { Origin: "http://localhost:5173" },
+    });
+    assert.equal(badOrigin.status, 403);
+
+    // Malformed cookie does not crash with 500
+    const badCookie = await fetch(`${baseUrl}/api/auth/me`, {
+      headers: { Cookie: "aegis_session=%E0%A4%A" },
+    });
+    assert.equal(badCookie.status, 200);
+
+    // Login rate limit triggers 429 after 10 attempts
+    let lastStatus = 0;
+    for (let i = 0; i < 11; i++) {
+      const resp = await fetch(`${baseUrl}/api/auth/login`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ passcode: "wrong" }),
+      });
+      lastStatus = resp.status;
+    }
+    assert.equal(lastStatus, 429);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test("Negative cross-user isolation: User B cannot read, overwrite, import-override, or delete User A records", async () => {
+  const repo = new JsonFileCloudRepository(
+    fs.mkdtempSync(path.join(os.tmpdir(), "aegis-iso-test-"))
+  );
+  const handler = createAegisApiHandler({
+    env: {
+      AEGIS_REQUIRE_AUTH: "true",
+      AEGIS_AUTH_SECRET: AUTH_SECRET,
+      AEGIS_OWNER_EMAIL: "user-a@aegis.cloud",
+      AEGIS_OWNER_NAME: "UserA",
+      AEGIS_OWNER_PASSCODE: PASSCODE,
+    },
+    repo,
+  });
+
+  const server = http.createServer(async (req, res) => {
+    await handler(req, res);
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  const base = `http://127.0.0.1:${port}`;
+
+  const tokenA = signSessionToken(
+    { id: "user-a", email: "user-a@aegis.cloud", name: "UserA" },
+    AUTH_SECRET
+  );
+  const tokenB = signSessionToken(
+    { id: "user-b", email: "user-b@aegis.cloud", name: "UserB" },
+    AUTH_SECRET
+  );
+
+  try {
+    // User A creates a private record and audit entry
+    const putA = await fetch(`${base}/api/memory`, {
+      method: "PUT",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${tokenA}`,
+      },
+      body: JSON.stringify({
+        id: "shared-id-1",
+        category: "task",
+        key: "secret_task",
+        value: "User A confidential",
+      }),
+    });
+    assert.equal(putA.status, 200);
+
+    await fetch(`${base}/api/audit`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${tokenA}`,
+      },
+      body: JSON.stringify({ directive: "User A secret directive" }),
+    });
+
+    // User B tries to read memory & audits -> must see 0 of User A's records
+    const listB = await fetch(`${base}/api/memory`, {
+      headers: { Authorization: `Bearer ${tokenB}` },
+    });
+    const listBJson = await listB.json();
+    assert.equal(listBJson.records.length, 0);
+
+    const auditsB = await fetch(`${base}/api/audit`, {
+      headers: { Authorization: `Bearer ${tokenB}` },
+    });
+    const auditsBJson = await auditsB.json();
+    assert.equal(auditsBJson.audits.length, 0);
+
+    // User B tries to delete User A's record ID -> must return deleted: false
+    const delB = await fetch(`${base}/api/memory?id=shared-id-1`, {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${tokenB}` },
+    });
+    const delBJson = await delB.json();
+    assert.equal(delBJson.deleted, false);
+
+    // User B tries to spoof user_id: "user-a" in body -> must only write to User B's namespace
+    await fetch(`${base}/api/memory`, {
+      method: "PUT",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${tokenB}`,
+      },
+      body: JSON.stringify({
+        id: "shared-id-1",
+        user_id: "user-a",
+        category: "task",
+        key: "secret_task",
+        value: "User B spoof attempt",
+      }),
+    });
+
+    const listA = await fetch(`${base}/api/memory`, {
+      headers: { Authorization: `Bearer ${tokenA}` },
+    });
+    const listAJson = await listA.json();
+    assert.equal(listAJson.records.length, 1);
+    assert.equal(listAJson.records[0].value, "User A confidential");
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});

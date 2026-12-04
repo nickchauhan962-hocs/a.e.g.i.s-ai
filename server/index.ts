@@ -36,6 +36,7 @@ const MIME_TYPES: Record<string, string> = {
   ".ico": "image/x-icon",
 };
 
+const isProduction = process.env.NODE_ENV === "production";
 const distDir = path.resolve(process.cwd(), "dist");
 const handleApi = createAegisApiHandler();
 const port = Number(process.env.PORT || 8787);
@@ -46,11 +47,20 @@ const server = http.createServer(async (req, res) => {
     if (handled) return;
 
     const reqUrl = new URL(req.url || "/", "http://localhost");
-    let relPath = decodeURIComponent(reqUrl.pathname).replace(/^\/+/, "");
+    let decodedPath: string;
+    try {
+      decodedPath = decodeURIComponent(reqUrl.pathname);
+    } catch {
+      res.statusCode = 400;
+      res.end("Bad Request");
+      return;
+    }
+
+    let relPath = decodedPath.replace(/^\/+/, "");
     if (!relPath) relPath = "index.html";
 
     const candidate = path.resolve(distDir, relPath);
-    if (!candidate.startsWith(distDir)) {
+    if (candidate !== distDir && !candidate.startsWith(distDir + path.sep)) {
       res.statusCode = 403;
       res.end("Forbidden");
       return;
@@ -73,14 +83,38 @@ const server = http.createServer(async (req, res) => {
       "Content-Type",
       MIME_TYPES[ext] || "application/octet-stream"
     );
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("X-Frame-Options", "DENY");
+    res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
     fs.createReadStream(filePath).pipe(res);
   } catch (err: unknown) {
+    console.error("[A.E.G.I.S. Server Error]", err);
     if (!res.writableEnded) {
       res.statusCode = 500;
-      res.end(err instanceof Error ? err.message : "Server error");
+      res.end(
+        isProduction
+          ? "Internal server error"
+          : err instanceof Error
+            ? err.message
+            : "Server error"
+      );
     }
   }
 });
+
+function shutdown(signal: string): void {
+  console.info(`[A.E.G.I.S. Cloud Server] received ${signal}, shutting down...`);
+  server.close(() => {
+    console.info("[A.E.G.I.S. Cloud Server] closed cleanly.");
+    process.exit(0);
+  });
+  setTimeout(() => {
+    process.exit(1);
+  }, 10_000).unref();
+}
+
+process.on("SIGTERM", () => shutdown("SIGTERM"));
+process.on("SIGINT", () => shutdown("SIGINT"));
 
 server.listen(port, () => {
   console.info(`[A.E.G.I.S. Cloud Server] listening on http://0.0.0.0:${port}`);

@@ -63,17 +63,25 @@ export class SupabaseRestRepository implements CloudRepository {
   }
 
   private headers(extra: Record<string, string> = {}): Record<string, string> {
-    return {
+    const base: Record<string, string> = {
       apikey: this.serviceKey,
-      Authorization: `Bearer ${this.serviceKey}`,
       "Content-Type": "application/json",
       ...extra,
     };
+    // Legacy service_role JWTs (eyJ...) require Authorization: Bearer;
+    // newer sb_secret_... keys must only be passed in the apikey header.
+    if (!this.serviceKey.startsWith("sb_")) {
+      base.Authorization = `Bearer ${this.serviceKey}`;
+    }
+    return base;
   }
 
   public async listMemory(userId: string): Promise<CloudMemoryRecord[]> {
     const url = `${this.baseUrl}/rest/v1/executive_memory?user_id=eq.${encodeURIComponent(userId)}&order=updated_at.desc`;
-    const resp = await fetch(url, { headers: this.headers() });
+    const resp = await fetch(url, {
+      headers: this.headers(),
+      signal: AbortSignal.timeout(10000),
+    });
     if (!resp.ok) {
       throw new Error(`Supabase listMemory failed (${resp.status})`);
     }
@@ -102,6 +110,7 @@ export class SupabaseRestRepository implements CloudRepository {
     const resp = await fetch(url, {
       method: "POST",
       headers: this.headers({ Prefer: "resolution=merge-duplicates" }),
+      signal: AbortSignal.timeout(10000),
       body: JSON.stringify({
         id: record.id,
         user_id: userId,
@@ -126,6 +135,7 @@ export class SupabaseRestRepository implements CloudRepository {
     const resp = await fetch(url, {
       method: "DELETE",
       headers: this.headers({ Prefer: "return=representation" }),
+      signal: AbortSignal.timeout(10000),
     });
     if (!resp.ok) {
       throw new Error(`Supabase deleteMemory failed (${resp.status})`);
@@ -177,7 +187,10 @@ export class SupabaseRestRepository implements CloudRepository {
     limit = 25
   ): Promise<CloudAuditEntry[]> {
     const url = `${this.baseUrl}/rest/v1/audit_logs?user_id=eq.${encodeURIComponent(userId)}&order=timestamp.desc&limit=${limit}`;
-    const resp = await fetch(url, { headers: this.headers() });
+    const resp = await fetch(url, {
+      headers: this.headers(),
+      signal: AbortSignal.timeout(10000),
+    });
     if (!resp.ok) {
       throw new Error(`Supabase listAudits failed (${resp.status})`);
     }
@@ -200,6 +213,7 @@ export class SupabaseRestRepository implements CloudRepository {
     const resp = await fetch(url, {
       method: "POST",
       headers: this.headers(),
+      signal: AbortSignal.timeout(10000),
       body: JSON.stringify({
         user_id: userId,
         timestamp: entry.timestamp,

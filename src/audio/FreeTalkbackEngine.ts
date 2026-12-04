@@ -498,6 +498,13 @@ export class FreeTalkbackEngine {
         .then(async (resp) => {
           if (epoch !== this.generationEpoch) return;
           if (!resp.ok) {
+            const errJson = (await resp.json().catch(() => ({}))) as { error?: string };
+            if (errJson.error?.includes("model_terms_required")) {
+              this.callbacks.onLog(
+                "GROQ ORPHEUS TTS: ACCEPT TERMS ONCE AT CONSOLE.GROQ.COM — USING BROWSER VOICE.",
+                true
+              );
+            }
             // Fall back cleanly to browser speechSynthesis when cloud TTS is unconfigured/unavailable
             this.pendingBlobs.set(id, null);
             this.speakWithBrowserFallback(cleaned);
@@ -921,14 +928,20 @@ export class FreeTalkbackEngine {
         if (ev.data.size > 0) chunks.push(ev.data);
       };
       recorder.onstop = async () => {
-        const blob = new Blob(chunks, { type: recorder.mimeType || "audio/webm" });
+        const mime = recorder.mimeType || "audio/webm";
+        const blob = new Blob(chunks, { type: mime });
         if (blob.size < 512) return;
+        const ext = mime.includes("mp4") || mime.includes("m4a")
+          ? "mp4"
+          : mime.includes("ogg")
+            ? "ogg"
+            : "webm";
         try {
           const resp = await fetch("/api/stt", {
             method: "POST",
             headers: {
-              "Content-Type": blob.type || "audio/webm",
-              "X-Audio-Filename": "speech.webm",
+              "Content-Type": mime,
+              "X-Audio-Filename": `speech.${ext}`,
             },
             credentials: "include",
             body: blob,

@@ -722,3 +722,47 @@ body.mode-cloud .hud-btn.active {
   color: var(--accent-amber);
   text-shadow: 0 0 12px rgba(255, 145, 0, 0.55);
 }
+
+@media (max-width: 768px) {
+  .hud-layer {
+    grid-template-columns: 1fr;
+    grid-template-rows: auto auto 1fr;
+    padding: max(10px, env(safe-area-inset-top)) 10px max(12px, env(safe-area-inset-bottom));
+    gap: 8px;
+    overflow-y: auto;
+  }
+
+  .panel-tl {
+    grid-column: 1;
+    grid-row: 1;
+  }
+
+  .panel-tr {
+    grid-column: 1;
+    grid-row: 2;
+  }
+
+  .hud-btn,
+  .hud-select {
+    min-height: 38px;
+    font-size: 9.5px;
+    letter-spacing: 1.2px;
+  }
+
+  .hud-modal,
+  .settings-modal,
+  .exec-modal {
+    width: 95vw;
+    max-height: 88dvh;
+  }
+
+  .settings-grid,
+  .exec-stat-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .floating-caption {
+    bottom: max(14px, env(safe-area-inset-bottom));
+    font-size: 10px;
+  }
+}

@@ -554,7 +554,7 @@ class AegisApp {
   }
 
   private handleKokoroStatus(status: KokoroStatus, progress?: number): void {
-    if (this.talkback.getTtsMode() === "cloud") {
+    if ((this.talkback?.getTtsMode() ?? "cloud") === "cloud") {
       this.kokoroStatusBadge.textContent = "VOICE: CLOUD FAST TTS";
       return;
     }
@@ -1024,6 +1024,26 @@ class AegisApp {
   }
 }
 
-window.addEventListener("DOMContentLoaded", () => {
-  new AegisApp();
+window.addEventListener("error", (ev) => {
+  console.error("[A.E.G.I.S. Runtime Error]", ev.error || ev.message);
 });
+
+const bootAegis = () => {
+  try {
+    new AegisApp();
+  } catch (err) {
+    console.error("[A.E.G.I.S. Boot Error]", err);
+    document.getElementById("hud-layer")?.classList.add("boot-brackets", "boot-ready");
+    const cap = document.getElementById("floating-caption");
+    if (cap) {
+      cap.textContent = `BOOT ERROR: ${err instanceof Error ? err.message : String(err)}`;
+      cap.classList.add("visible", "amber");
+    }
+  }
+};
+
+if (document.readyState === "loading") {
+  window.addEventListener("DOMContentLoaded", bootAegis);
+} else {
+  bootAegis();
+}

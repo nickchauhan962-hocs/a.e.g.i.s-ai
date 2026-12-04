@@ -28,17 +28,17 @@ export function loadAuthConfig(env: Record<string, string | undefined>): AuthCon
   const supabaseAnonKey = env.SUPABASE_ANON_KEY?.trim() || undefined;
   const explicitSecret = env.AEGIS_AUTH_SECRET?.trim();
   const isProduction = env.NODE_ENV === "production";
+  const ownerEmail = env.AEGIS_OWNER_EMAIL?.trim() || "nick@aegis.local";
+  const ownerName = env.AEGIS_OWNER_NAME?.trim() || "Nick";
+  const ownerPasscode = env.AEGIS_OWNER_PASSCODE?.trim() || undefined;
 
-  if (isProduction && !supabaseUrl && !explicitSecret) {
+  if (isProduction && !explicitSecret && (!supabaseUrl || ownerPasscode)) {
     throw new Error(
-      "PRODUCTION_AUTH_UNCONFIGURED: AEGIS_AUTH_SECRET or SUPABASE_URL is required in production."
+      "PRODUCTION_AUTH_UNCONFIGURED: AEGIS_AUTH_SECRET is required in production for session signing."
     );
   }
 
   const authSecret = explicitSecret || EPHEMERAL_BOOT_SECRET;
-  const ownerEmail = env.AEGIS_OWNER_EMAIL?.trim() || "nick@aegis.local";
-  const ownerName = env.AEGIS_OWNER_NAME?.trim() || "Nick";
-  const ownerPasscode = env.AEGIS_OWNER_PASSCODE?.trim() || undefined;
 
   return {
     supabaseUrl,
@@ -150,7 +150,13 @@ export function extractCookies(req: IncomingMessage): Record<string, string> {
     if (idx <= 0) continue;
     const k = part.slice(0, idx).trim();
     const v = part.slice(idx + 1).trim();
-    if (k) out[k] = decodeURIComponent(v);
+    if (k) {
+      try {
+        out[k] = decodeURIComponent(v);
+      } catch {
+        out[k] = v;
+      }
+    }
   }
   return out;
 }
@@ -183,6 +189,20 @@ export function buildSessionCookieHeader(
   return attrs.join("; ");
 }
 
+export function buildLogoutCookieHeader(isSecure: boolean): string {
+  const attrs = [
+    `${SESSION_COOKIE_NAME}=`,
+    "HttpOnly",
+    "SameSite=Lax",
+    "Path=/",
+    "Max-Age=0",
+  ];
+  if (isSecure) {
+    attrs.push("Secure");
+  }
+  return attrs.join("; ");
+}
+
 export async function authenticateRequest(
   req: IncomingMessage,
   config: AuthConfig
@@ -204,6 +224,7 @@ export async function authenticateRequest(
           Authorization: `Bearer ${token}`,
           apikey: config.supabaseAnonKey,
         },
+        signal: AbortSignal.timeout(8000),
       });
       if (!resp.ok) return null;
       const data = (await resp.json()) as {
