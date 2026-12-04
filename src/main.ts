@@ -2,7 +2,17 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { AcousticAnalyzer } from "./audio/AcousticAnalyzer";
 import { BrowserVoiceFallback } from "./audio/BrowserVoiceFallback";
+import {
+  FreeTalkbackEngine,
+  type KokoroStatus,
+  type TalkbackLang,
+  type TalkbackState,
+} from "./audio/FreeTalkbackEngine";
 import { GeminiLiveAudioEngine } from "./audio/GeminiLiveAudioEngine";
+import {
+  getStoredHfToken,
+  saveStoredHfToken,
+} from "./brain/HuggingFaceBrain";
 import {
   GeminiLiveClient,
   type GeminiVoiceName,
@@ -10,6 +20,7 @@ import {
   type LiveToolCall,
 } from "./brain/GeminiLiveClient";
 import { AegisHologram, type BrainMode } from "./engine/AegisHologram";
+import type { KokoroVoiceId } from "./workers/tts.worker";
 
 interface AegisTelemetryPayload {
   cpu_usage_percent: number;
@@ -51,6 +62,7 @@ class AegisApp {
   private hologram: AegisHologram;
   private acoustic: AcousticAnalyzer;
   private browserVoice: BrowserVoiceFallback | null = null;
+  private talkback: FreeTalkbackEngine;
   private geminiAudio: GeminiLiveAudioEngine;
   private geminiLive: GeminiLiveClient;
 
@@ -65,7 +77,17 @@ class AegisApp {
   private btnLocalCore = document.getElementById("btn-local-core") as HTMLButtonElement;
   private btnCloudUplink = document.getElementById("btn-cloud-uplink") as HTMLButtonElement;
   private btnLiveLink = document.getElementById("btn-live-link") as HTMLButtonElement;
+  private btnTalkbackToggle = document.getElementById("btn-talkback-toggle") as HTMLButtonElement;
+  private btnTalkbackInterrupt = document.getElementById("btn-talkback-interrupt") as HTMLButtonElement;
+  private kokoroStatusBadge = document.getElementById("kokoro-status-badge") as HTMLElement;
+  private kokoroVoiceSelect = document.getElementById("kokoro-voice-select") as HTMLSelectElement;
+  private sttLangSelect = document.getElementById("stt-lang-select") as HTMLSelectElement;
   private btnSetGeminiKey = document.getElementById("btn-set-gemini-key") as HTMLButtonElement;
+  private btnSetHfToken = document.getElementById("btn-set-hf-token") as HTMLButtonElement;
+  private hfTokenModal = document.getElementById("hf-token-modal") as HTMLElement;
+  private hfTokenInput = document.getElementById("hf-token-input") as HTMLInputElement;
+  private btnCancelHfToken = document.getElementById("btn-cancel-hf-token") as HTMLButtonElement;
+  private btnSaveHfToken = document.getElementById("btn-save-hf-token") as HTMLButtonElement;
   private voiceSelect = document.getElementById("voice-select") as HTMLSelectElement;
   private btnMicArmed = document.getElementById("btn-mic-armed") as HTMLButtonElement;
   private btnVoiceToggle = document.getElementById("btn-voice-toggle") as HTMLButtonElement;
@@ -101,6 +123,26 @@ class AegisApp {
     this.hologram = new AegisHologram(this.stageEl);
     this.acoustic = new AcousticAnalyzer();
     this.geminiAudio = new GeminiLiveAudioEngine();
+    this.talkback = new FreeTalkbackEngine({
+      onStateChange: (state) => this.handleTalkbackStateChange(state),
+      onKokoroStatus: (status, progress) =>
+        this.handleKokoroStatus(status, progress),
+      onInterimTranscript: (text) => {
+        this.showCaption(`USER: ${text}...`);
+      },
+      onFinalTranscript: (text) => {
+        this.showCaption(`USER: ${text}`);
+        this.appendLog(`USER >> ${text}`);
+      },
+      onAssistantToken: (fullText) => {
+        this.showCaption(`A.E.G.I.S.: ${fullText}`, true);
+      },
+      onAmplitude: (amp, speaking) => {
+        this.acoustic.setTtsAmplitude(amp, speaking);
+      },
+      onLog: (msg, amber) => this.appendLog(msg, amber),
+      onTokenMissing: () => this.openHfTokenModal(),
+    });
     this.geminiLive = new GeminiLiveClient(this.geminiAudio, {
       onStateChange: (state) => this.handleLiveStateChange(state),
       onInputTranscript: (chunk) => this.appendLog(`USER >> ${chunk}`),
@@ -155,6 +197,38 @@ class AegisApp {
 
     this.btnLiveLink.addEventListener("click", () => {
       void this.toggleGeminiLive();
+    });
+
+    this.btnTalkbackToggle.addEventListener("click", () => {
+      this.toggleFreeTalkback();
+    });
+
+    this.btnTalkbackInterrupt.addEventListener("click", () => {
+      this.talkback.interrupt(true);
+      this.showCaption("INTERRUPTED // LISTENING...");
+    });
+
+    this.kokoroVoiceSelect.addEventListener("change", () => {
+      this.talkback.setVoice(this.kokoroVoiceSelect.value as KokoroVoiceId);
+    });
+
+    this.sttLangSelect.addEventListener("change", () => {
+      this.talkback.setLanguage(this.sttLangSelect.value as TalkbackLang);
+    });
+
+    this.btnSetHfToken.addEventListener("click", () => {
+      this.settingsModal.classList.add("hidden");
+      this.openHfTokenModal();
+    });
+
+    this.btnCancelHfToken.addEventListener("click", () => {
+      this.hfTokenModal.classList.add("hidden");
+    });
+
+    this.btnSaveHfToken.addEventListener("click", () => {
+      saveStoredHfToken(this.hfTokenInput.value);
+      this.hfTokenModal.classList.add("hidden");
+      this.appendLog("HUGGING FACE TOKEN SAVED.");
     });
 
     this.voiceSelect.addEventListener("change", () => {
@@ -216,6 +290,7 @@ class AegisApp {
       this.btnVoiceToggle.classList.toggle("active", this.voiceEnabled);
       if (!this.voiceEnabled) {
         this.geminiAudio.flushPlayback();
+        this.talkback.interrupt(false);
         if (this.browserVoice) {
           this.browserVoice.interruptSpeech();
         } else if ("speechSynthesis" in window) {
@@ -259,6 +334,14 @@ class AegisApp {
       } else if (e.altKey && e.code === "Space") {
         e.preventDefault();
         void this.triggerVoiceListen();
+      } else if (e.key === "Escape") {
+        if (
+          this.talkback.getState() === "SPEAKING" ||
+          this.talkback.getState() === "THINKING"
+        ) {
+          this.talkback.interrupt(true);
+          this.showCaption("INTERRUPTED // LISTENING...");
+        }
       }
     });
   }
@@ -275,6 +358,68 @@ class AegisApp {
     this.geminiKeyInput.value = this.getGeminiApiKey();
     this.geminiKeyModal.classList.remove("hidden");
     this.geminiKeyInput.focus();
+  }
+
+  private openHfTokenModal(): void {
+    this.hfTokenInput.value = getStoredHfToken();
+    this.hfTokenModal.classList.remove("hidden");
+    this.hfTokenInput.focus();
+  }
+
+  private toggleFreeTalkback(): void {
+    if (this.geminiLive.isConnected()) {
+      this.geminiLive.disconnect();
+    }
+    const state = this.talkback.getState();
+    if (state === "SPEAKING" || state === "THINKING") {
+      this.talkback.interrupt(true);
+      this.showCaption("INTERRUPTED // LISTENING...");
+      return;
+    }
+    if (this.talkback.isArmed()) {
+      this.talkback.stopListening();
+      this.showCaption("TALKBACK STANDBY");
+    } else {
+      this.browserVoice?.stopListening();
+      this.browserVoice?.interruptSpeech();
+      this.talkback.startListening();
+    }
+  }
+
+  private handleTalkbackStateChange(state: TalkbackState): void {
+    const isActive = state !== "IDLE";
+    this.btnTalkbackToggle.classList.toggle("active", isActive);
+    this.btnTalkbackInterrupt.classList.toggle(
+      "hidden",
+      state !== "SPEAKING" && state !== "THINKING"
+    );
+
+    if (state === "IDLE") {
+      this.btnTalkbackToggle.textContent = "[ TALKBACK: STANDBY ]";
+      this.voiceState = "IDLE";
+    } else if (state === "LISTENING") {
+      this.btnTalkbackToggle.textContent = "[ TALKBACK: LISTENING ]";
+      this.voiceState = "LISTENING";
+      this.hologram.triggerExecutePulse(1000);
+      this.showCaption("LISTENING...");
+    } else if (state === "THINKING") {
+      this.btnTalkbackToggle.textContent = "[ TALKBACK: THINKING ]";
+      this.voiceState = "IDLE";
+    } else if (state === "SPEAKING") {
+      this.btnTalkbackToggle.textContent = "[ TALKBACK: SPEAKING ]";
+      this.voiceState = "SPEAKING";
+    }
+  }
+
+  private handleKokoroStatus(status: KokoroStatus, progress?: number): void {
+    if (status === "loading") {
+      const pct = typeof progress === "number" ? ` ${progress}%` : "...";
+      this.kokoroStatusBadge.textContent = `VOICE: KOKORO LOADING${pct}`;
+    } else if (status === "ready") {
+      this.kokoroStatusBadge.textContent = "VOICE: KOKORO-82M READY";
+    } else {
+      this.kokoroStatusBadge.textContent = "VOICE: BROWSER FALLBACK";
+    }
   }
 
   private async toggleGeminiLive(forceConnect = false): Promise<void> {
@@ -395,6 +540,11 @@ class AegisApp {
 
     if (this.getGeminiApiKey().length > 0 || this.geminiLive.isConnected()) {
       await this.toggleGeminiLive();
+      return;
+    }
+
+    if (this.talkback.isSupported() && !isTauriEnv()) {
+      this.toggleFreeTalkback();
       return;
     }
 

@@ -1,0 +1,733 @@
+import {
+  streamBrainReply,
+  trimConversationTurns,
+  type BrainMessage,
+} from "../brain/HuggingFaceBrain";
+import type {
+  KokoroVoiceId,
+  TtsWorkerRequest,
+  TtsWorkerResponse,
+} from "../workers/tts.worker";
+import { cleanTextForSpeech } from "./BrowserVoiceFallback";
+
+export type TalkbackLang = "en-US" | "en-IN";
+export type TalkbackState = "IDLE" | "LISTENING" | "THINKING" | "SPEAKING";
+export type KokoroStatus = "loading" | "ready" | "error";
+
+export interface FreeTalkbackCallbacks {
+  onStateChange: (state: TalkbackState) => void;
+  onKokoroStatus: (status: KokoroStatus, progress?: number, error?: string) => void;
+  onInterimTranscript: (text: string) => void;
+  onFinalTranscript: (text: string) => void;
+  onAssistantToken: (fullText: string) => void;
+  onAmplitude: (amplitude: number, speaking: boolean) => void;
+  onLog: (message: string, amber?: boolean) => void;
+  onTokenMissing?: () => void;
+}
+
+interface SpeechRecognitionAlt {
+  transcript: string;
+}
+
+interface SpeechRecognitionRes {
+  isFinal: boolean;
+  length: number;
+  [index: number]: SpeechRecognitionAlt;
+}
+
+interface SpeechRecognitionEvt extends Event {
+  resultIndex: number;
+  results: {
+    length: number;
+    [index: number]: SpeechRecognitionRes;
+  };
+}
+
+interface SpeechRecognitionInstance extends EventTarget {
+  continuous: boolean;
+  interimResults: boolean;
+  lang: string;
+  onresult: ((event: SpeechRecognitionEvt) => void) | null;
+  onerror: ((event: Event & { error?: string }) => void) | null;
+  onend: (() => void) | null;
+  start(): void;
+  stop(): void;
+  abort(): void;
+}
+
+export class FreeTalkbackEngine {
+  private callbacks: FreeTalkbackCallbacks;
+  private worker: Worker | null = null;
+  private kokoroStatus: KokoroStatus = "loading";
+  private voice: KokoroVoiceId = "af_heart";
+  private lang: TalkbackLang = "en-US";
+
+  private recognition: SpeechRecognitionInstance | null = null;
+  private armed = false;
+  private activeListening = false;
+  private pausedForSpeech = false;
+  private state: TalkbackState = "IDLE";
+
+  private history: BrainMessage[] = [];
+  private activeAbort: AbortController | null = null;
+  private generationEpoch = 0;
+
+  // Ordered sentence -> Blob playback queue
+  private nextSentenceId = 1;
+  private nextExpectedPlayId = 1;
+  private streamFinished = true;
+  private pendingBlobs = new Map<number, Blob | null>();
+  private playing = false;
+  private currentAudio: HTMLAudioElement | null = null;
+  private currentAudioUrl: string | null = null;
+  private currentBufferSource: AudioBufferSourceNode | null = null;
+  private audioCtx: AudioContext | null = null;
+  private analyser: AnalyserNode | null = null;
+  private ampRafId: number | null = null;
+  private fallbackAmpTimer: number | null = null;
+  private fallbackUtteranceCount = 0;
+  private activeUtterances = new Set<SpeechSynthesisUtterance>();
+
+  constructor(callbacks: FreeTalkbackCallbacks) {
+    this.callbacks = callbacks;
+    if ("speechSynthesis" in window) {
+      window.speechSynthesis.getVoices();
+    }
+    this.initWorker();
+  }
+
+  private initWorker(): void {
+    try {
+      this.worker = new Worker(
+        new URL("../workers/tts.worker.ts", import.meta.url),
+        { type: "module" }
+      );
+      this.worker.addEventListener(
+        "message",
+        (event: MessageEvent<TtsWorkerResponse>) => {
+          this.handleWorkerMessage(event.data);
+        }
+      );
+      this.worker.addEventListener("error", (err) => {
+        this.kokoroStatus = "error";
+        this.callbacks.onKokoroStatus("error", undefined, err.message);
+        this.callbacks.onLog(
+          `KOKORO WORKER ERROR // USING BROWSER TTS FALLBACK (${err.message})`,
+          true
+        );
+      });
+      const initMsg: TtsWorkerRequest = { type: "init" };
+      this.worker.postMessage(initMsg);
+    } catch (err: unknown) {
+      this.kokoroStatus = "error";
+      const message = err instanceof Error ? err.message : "Worker unavailable";
+      this.callbacks.onKokoroStatus("error", undefined, message);
+    }
+  }
+
+  private handleWorkerMessage(msg: TtsWorkerResponse): void {
+    if (msg.type === "status") {
+      this.kokoroStatus = msg.status;
+      this.callbacks.onKokoroStatus(msg.status, msg.progress, msg.error);
+      if (msg.status === "ready") {
+        this.callbacks.onLog("KOKORO-82M NEURAL VOICE ONLINE (LOCAL WEBASSEMBLY)");
+      }
+      return;
+    }
+
+    if (msg.type === "audio") {
+      console.info(
+        `[AEGIS TTS] Worker audio received id=${msg.id} size=${msg.blob.size} nextPlay=${this.nextExpectedPlayId}`
+      );
+      if (msg.id < this.nextExpectedPlayId) {
+        return; // Stale chunk from interrupted turn
+      }
+      this.pendingBlobs.set(msg.id, msg.blob);
+      void this.drainAudioQueue();
+      return;
+    }
+
+    if (msg.type === "speak-error") {
+      if (msg.id < this.nextExpectedPlayId) {
+        return;
+      }
+      this.callbacks.onLog(`KOKORO SYNTH ERROR // ${msg.error}`, true);
+      this.pendingBlobs.set(msg.id, null);
+      void this.drainAudioQueue();
+    }
+  }
+
+  public isSupported(): boolean {
+    return Boolean(window.SpeechRecognition || window.webkitSpeechRecognition);
+  }
+
+  public isArmed(): boolean {
+    return this.armed;
+  }
+
+  public getState(): TalkbackState {
+    return this.state;
+  }
+
+  public getKokoroStatus(): KokoroStatus {
+    return this.kokoroStatus;
+  }
+
+  public setVoice(voice: KokoroVoiceId): void {
+    this.voice = voice;
+  }
+
+  public setLanguage(lang: TalkbackLang): void {
+    this.lang = lang;
+    if (this.recognition) {
+      this.recognition.lang = lang;
+      if (this.activeListening) {
+        try {
+          this.recognition.stop();
+        } catch {
+          // Will restart via onend
+        }
+      }
+    }
+  }
+
+  public startListening(): boolean {
+    this.unlockAudio();
+    const Ctor = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!Ctor) {
+      this.callbacks.onLog(
+        "BROWSER STT UNAVAILABLE // USE CHROME OR EDGE FOR VOICE TALKBACK.",
+        true
+      );
+      return false;
+    }
+
+    this.armed = true;
+    if (this.state === "SPEAKING" || this.state === "THINKING") {
+      this.pausedForSpeech = true;
+      return true;
+    }
+
+    if (!this.recognition) {
+      this.recognition = this.createRecognition(
+        Ctor as unknown as new () => SpeechRecognitionInstance
+      );
+    }
+    this.recognition.lang = this.lang;
+
+    if (!this.activeListening) {
+      try {
+        this.recognition.start();
+        this.activeListening = true;
+        this.setState("LISTENING");
+      } catch {
+        // Ignore if already starting
+      }
+    }
+    return true;
+  }
+
+  public stopListening(): void {
+    this.armed = false;
+    this.pausedForSpeech = false;
+    this.activeListening = false;
+    if (this.recognition) {
+      try {
+        this.recognition.stop();
+      } catch {
+        // Ignore stop errors
+      }
+    }
+    if (this.state === "LISTENING") {
+      this.setState("IDLE");
+    }
+  }
+
+  public unlockAudio(): void {
+    try {
+      if (!this.audioCtx) {
+        this.audioCtx = new AudioContext();
+      }
+      if (this.audioCtx.state === "suspended") {
+        void this.audioCtx.resume();
+      }
+    } catch {
+      // AudioContext unavailable
+    }
+  }
+
+  private resetPlaybackState(): void {
+    this.generationEpoch += 1;
+    this.activeAbort?.abort();
+    this.activeAbort = null;
+
+    this.streamFinished = true;
+    this.pendingBlobs.clear();
+    this.nextExpectedPlayId = this.nextSentenceId;
+    this.playing = false;
+    this.fallbackUtteranceCount = 0;
+    this.activeUtterances.clear();
+
+    if (this.currentBufferSource) {
+      try {
+        this.currentBufferSource.stop();
+        this.currentBufferSource.disconnect();
+      } catch {
+        // Ignore already stopped
+      }
+      this.currentBufferSource = null;
+    }
+    if (this.currentAudio) {
+      this.currentAudio.pause();
+      this.currentAudio.src = "";
+      this.currentAudio = null;
+    }
+    if (this.currentAudioUrl) {
+      URL.revokeObjectURL(this.currentAudioUrl);
+      this.currentAudioUrl = null;
+    }
+    if (
+      "speechSynthesis" in window &&
+      (window.speechSynthesis.speaking || window.speechSynthesis.pending)
+    ) {
+      window.speechSynthesis.cancel();
+    }
+
+    this.stopAmplitudeLoops();
+    this.callbacks.onAmplitude(0, false);
+  }
+
+  public interrupt(resumeListening = true): void {
+    this.resetPlaybackState();
+
+    if (resumeListening && this.armed) {
+      this.pausedForSpeech = false;
+      this.setState("LISTENING");
+      this.resumeRecognitionIfArmed();
+    } else {
+      this.stopListening();
+      this.setState("IDLE");
+    }
+  }
+
+  public async sendTurn(userText: string): Promise<void> {
+    const trimmed = userText.trim();
+    if (!trimmed) return;
+
+    // Cancel any previous reply without disarming continuous listening
+    this.resetPlaybackState();
+    const epoch = this.generationEpoch;
+
+    // Echo prevention: pause SpeechRecognition while thinking/speaking
+    this.pauseRecognitionForSpeech();
+    this.setState("THINKING");
+
+    this.history = trimConversationTurns(
+      [...this.history, { role: "user", content: trimmed }],
+      10
+    );
+
+    const abortController = new AbortController();
+    this.activeAbort = abortController;
+    this.streamFinished = false;
+    this.nextExpectedPlayId = this.nextSentenceId;
+
+    let sentenceBuffer = "";
+    let fullAssistantText = "";
+    let sentFirstClause = false;
+
+    try {
+      const reply = await streamBrainReply({
+        messages: this.history,
+        signal: abortController.signal,
+        onToken: (token) => {
+          if (epoch !== this.generationEpoch) return;
+          fullAssistantText += token;
+          sentenceBuffer += token;
+          this.callbacks.onAssistantToken(fullAssistantText);
+
+          // Flush first clause early (on comma/semicolon/colon >= 18 chars) or any completed sentence
+          const boundaryRegex = !sentFirstClause
+            ? /^([\s\S]{18,}?[,;:.!?]|[\s\S]*?[.!?])(\s+|$)/
+            : /^([\s\S]*?[.!?])(\s+|$)/;
+          let match = sentenceBuffer.match(boundaryRegex);
+          while (match) {
+            const completed = match[1].trim();
+            sentenceBuffer = sentenceBuffer.slice(match[0].length);
+            if (completed) {
+              sentFirstClause = true;
+              this.dispatchSentenceToTts(completed);
+            }
+            const nextRegex = /^([\s\S]*?[.!?])(\s+|$)/;
+            match = sentenceBuffer.match(nextRegex);
+          }
+        },
+      });
+
+      if (epoch !== this.generationEpoch) return;
+
+      const remainder = sentenceBuffer.trim();
+      if (remainder) {
+        this.dispatchSentenceToTts(remainder);
+      }
+
+      const finalReply = (fullAssistantText || reply).trim();
+      if (finalReply) {
+        this.history = trimConversationTurns(
+          [...this.history, { role: "assistant", content: finalReply }],
+          10
+        );
+      }
+
+      this.streamFinished = true;
+      this.maybeFinishSpeakingTurn();
+    } catch (err: unknown) {
+      if (err instanceof DOMException && err.name === "AbortError") {
+        return;
+      }
+      const message = err instanceof Error ? err.message : "Brain stream error";
+      if (message === "HF_TOKEN_MISSING") {
+        this.callbacks.onLog(
+          "HF_TOKEN MISSING // SET YOUR FREE HUGGING FACE READ TOKEN IN SETTINGS OR .env.local",
+          true
+        );
+        this.callbacks.onTokenMissing?.();
+      } else {
+        this.callbacks.onLog(`BRAIN ERROR // ${message}`, true);
+      }
+      this.streamFinished = true;
+      this.setState(this.armed ? "LISTENING" : "IDLE");
+      this.resumeRecognitionIfArmed();
+    }
+  }
+
+  private dispatchSentenceToTts(rawSentence: string): void {
+    const cleaned = cleanTextForSpeech(rawSentence);
+    if (!cleaned) return;
+
+    this.setState("SPEAKING");
+
+    if (this.kokoroStatus === "ready" && this.worker) {
+      const id = this.nextSentenceId++;
+      console.info(
+        `[AEGIS TTS] Dispatching to Kokoro id=${id} voice=${this.voice}: "${cleaned}"`
+      );
+      const msg: TtsWorkerRequest = {
+        type: "speak",
+        id,
+        text: cleaned,
+        voice: this.voice,
+      };
+      this.worker.postMessage(msg);
+    } else {
+      // Automatic fallback to window.speechSynthesis while Kokoro ~86MB downloads
+      console.info(
+        `[AEGIS TTS] Kokoro status=${this.kokoroStatus}, using speechSynthesis: "${cleaned}"`
+      );
+      this.speakWithBrowserFallback(cleaned);
+    }
+  }
+
+  private async drainAudioQueue(): Promise<void> {
+    if (this.playing) return;
+    this.playing = true;
+
+    try {
+      while (this.pendingBlobs.has(this.nextExpectedPlayId)) {
+        const blob = this.pendingBlobs.get(this.nextExpectedPlayId) ?? null;
+        this.pendingBlobs.delete(this.nextExpectedPlayId);
+        this.nextExpectedPlayId += 1;
+
+        if (blob) {
+          await this.playAudioBlob(blob);
+        }
+      }
+    } finally {
+      this.playing = false;
+      this.maybeFinishSpeakingTurn();
+    }
+  }
+
+  private async playAudioBlob(blob: Blob): Promise<void> {
+    this.setState("SPEAKING");
+
+    // Primary path: decode WAV Blob directly into unlocked Web Audio API
+    try {
+      if (!this.audioCtx) {
+        this.audioCtx = new AudioContext();
+      }
+      if (this.audioCtx.state === "suspended") {
+        await this.audioCtx.resume();
+      }
+
+      const arrayBuffer = await blob.arrayBuffer();
+      const audioBuffer = await this.audioCtx.decodeAudioData(arrayBuffer);
+      console.info(
+        `[AEGIS TTS] Playing Kokoro AudioBuffer duration=${audioBuffer.duration.toFixed(2)}s ctx=${this.audioCtx.state}`
+      );
+
+      await new Promise<void>((resolve) => {
+        if (!this.audioCtx) {
+          resolve();
+          return;
+        }
+        const source = this.audioCtx.createBufferSource();
+        source.buffer = audioBuffer;
+        this.analyser = this.audioCtx.createAnalyser();
+        this.analyser.fftSize = 128;
+        source.connect(this.analyser);
+        this.analyser.connect(this.audioCtx.destination);
+        this.currentBufferSource = source;
+
+        const data = new Uint8Array(this.analyser.frequencyBinCount);
+        const tick = () => {
+          if (!this.analyser || this.currentBufferSource !== source) return;
+          this.analyser.getByteTimeDomainData(data);
+          let sum = 0;
+          for (let i = 0; i < data.length; i += 1) {
+            const v = (data[i] - 128) / 128;
+            sum += v * v;
+          }
+          const rms = Math.min(1, Math.sqrt(sum / data.length) * 3.2);
+          this.callbacks.onAmplitude(rms, true);
+          this.ampRafId = requestAnimationFrame(tick);
+        };
+        this.ampRafId = requestAnimationFrame(tick);
+
+        source.onended = () => {
+          if (this.currentBufferSource === source) {
+            this.currentBufferSource = null;
+          }
+          this.stopAmplitudeLoops();
+          this.callbacks.onAmplitude(0, false);
+          resolve();
+        };
+
+        source.start(0);
+      });
+      return;
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.callbacks.onLog(`WEBAUDIO PLAYBACK FALLBACK // ${message}`, true);
+    }
+
+    // Fallback path: plain HTMLAudioElement without createMediaElementSource
+    await new Promise<void>((resolve) => {
+      const url = URL.createObjectURL(blob);
+      const audio = new Audio(url);
+      this.currentAudio = audio;
+      this.currentAudioUrl = url;
+      this.startFallbackAmplitudeLoop();
+
+      const cleanup = () => {
+        this.stopAmplitudeLoops();
+        this.callbacks.onAmplitude(0, false);
+        if (this.currentAudio === audio) {
+          this.currentAudio = null;
+        }
+        if (this.currentAudioUrl === url) {
+          URL.revokeObjectURL(url);
+          this.currentAudioUrl = null;
+        }
+        resolve();
+      };
+
+      audio.addEventListener("ended", cleanup, { once: true });
+      audio.addEventListener("error", cleanup, { once: true });
+      audio.play().catch((playErr: unknown) => {
+        const msg = playErr instanceof Error ? playErr.message : String(playErr);
+        this.callbacks.onLog(`AUDIO PLAYBACK BLOCKED // ${msg}`, true);
+        cleanup();
+      });
+    });
+  }
+
+  private speakWithBrowserFallback(text: string): void {
+    if (!("speechSynthesis" in window)) {
+      this.maybeFinishSpeakingTurn();
+      return;
+    }
+
+    this.fallbackUtteranceCount += 1;
+    const utter = new SpeechSynthesisUtterance(text);
+    utter.lang = this.lang;
+    utter.rate = 1.03;
+    utter.pitch = 0.96;
+
+    const voices = window.speechSynthesis.getVoices();
+    if (voices.length > 0) {
+      const langPrefix = this.lang.toLowerCase();
+      const match =
+        voices.find((v) => v.lang.toLowerCase() === langPrefix) ||
+        voices.find((v) => v.lang.toLowerCase().startsWith("en"));
+      if (match) {
+        utter.voice = match;
+      }
+    }
+
+    this.activeUtterances.add(utter);
+
+    let finished = false;
+    const done = () => {
+      if (finished) return;
+      finished = true;
+      window.clearTimeout(safetyTimer);
+      this.activeUtterances.delete(utter);
+      this.fallbackUtteranceCount = Math.max(0, this.fallbackUtteranceCount - 1);
+      if (this.fallbackUtteranceCount === 0) {
+        this.stopAmplitudeLoops();
+        this.callbacks.onAmplitude(0, false);
+        this.maybeFinishSpeakingTurn();
+      }
+    };
+
+    // Safety timer in case Chrome speechSynthesis stalls without firing onend
+    const safetyTimer = window.setTimeout(
+      done,
+      Math.max(4500, text.length * 110)
+    );
+
+    utter.onstart = () => {
+      this.setState("SPEAKING");
+      this.startFallbackAmplitudeLoop();
+    };
+    utter.onend = done;
+    utter.onerror = done;
+
+    window.speechSynthesis.speak(utter);
+    window.speechSynthesis.resume();
+  }
+
+  private maybeFinishSpeakingTurn(): void {
+    const hasMoreKokoroAudio =
+      this.playing ||
+      this.nextExpectedPlayId < this.nextSentenceId ||
+      this.pendingBlobs.size > 0;
+    const hasMoreFallback = this.fallbackUtteranceCount > 0;
+
+    if (this.streamFinished && !hasMoreKokoroAudio && !hasMoreFallback) {
+      this.callbacks.onAmplitude(0, false);
+      if (this.armed) {
+        this.pausedForSpeech = false;
+        this.setState("LISTENING");
+        this.resumeRecognitionIfArmed();
+      } else {
+        this.setState("IDLE");
+      }
+    }
+  }
+
+  private startFallbackAmplitudeLoop(): void {
+    if (this.fallbackAmpTimer !== null) return;
+    let phase = 0;
+    this.fallbackAmpTimer = window.setInterval(() => {
+      phase += 0.35;
+      const amp = 0.24 + Math.abs(Math.sin(phase)) * 0.42;
+      this.callbacks.onAmplitude(amp, true);
+    }, 55);
+  }
+
+  private stopAmplitudeLoops(): void {
+    if (this.ampRafId !== null) {
+      cancelAnimationFrame(this.ampRafId);
+      this.ampRafId = null;
+    }
+    if (this.fallbackAmpTimer !== null) {
+      clearInterval(this.fallbackAmpTimer);
+      this.fallbackAmpTimer = null;
+    }
+  }
+
+  private pauseRecognitionForSpeech(): void {
+    if (this.activeListening && this.recognition) {
+      this.pausedForSpeech = true;
+      this.activeListening = false;
+      try {
+        this.recognition.stop();
+      } catch {
+        // Ignore stop error
+      }
+    }
+  }
+
+  private resumeRecognitionIfArmed(): void {
+    if (!this.armed || this.activeListening) return;
+    const Ctor = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!Ctor) return;
+    if (!this.recognition) {
+      this.recognition = this.createRecognition(
+        Ctor as unknown as new () => SpeechRecognitionInstance
+      );
+    }
+    this.recognition.lang = this.lang;
+    try {
+      this.recognition.start();
+      this.activeListening = true;
+    } catch {
+      // Ignore if already running
+    }
+  }
+
+  private createRecognition(
+    Ctor: new () => SpeechRecognitionInstance
+  ): SpeechRecognitionInstance {
+    const recognition = new Ctor();
+    recognition.continuous = true;
+    recognition.interimResults = true;
+    recognition.lang = this.lang;
+
+    recognition.onresult = (event: SpeechRecognitionEvt) => {
+      if (this.state === "SPEAKING" || this.state === "THINKING") {
+        return;
+      }
+
+      let interim = "";
+      let finalTranscript = "";
+      for (let i = event.resultIndex; i < event.results.length; i += 1) {
+        const result = event.results[i];
+        const piece = result[0]?.transcript ?? "";
+        if (result.isFinal) {
+          finalTranscript += piece;
+        } else {
+          interim += piece;
+        }
+      }
+
+      if (interim.trim()) {
+        this.callbacks.onInterimTranscript(interim.trim());
+      }
+      if (finalTranscript.trim()) {
+        const cleanFinal = finalTranscript.trim();
+        this.callbacks.onFinalTranscript(cleanFinal);
+        void this.sendTurn(cleanFinal);
+      }
+    };
+
+    recognition.onerror = (event) => {
+      if (event.error === "not-allowed" || event.error === "service-not-allowed") {
+        this.armed = false;
+        this.activeListening = false;
+        this.setState("IDLE");
+        this.callbacks.onLog("MICROPHONE PERMISSION DENIED FOR VOICE TALKBACK.", true);
+      }
+    };
+
+    recognition.onend = () => {
+      this.activeListening = false;
+      if (this.armed && !this.pausedForSpeech && this.state === "LISTENING") {
+        window.setTimeout(() => {
+          this.resumeRecognitionIfArmed();
+        }, 180);
+      }
+    };
+
+    return recognition;
+  }
+
+  private setState(next: TalkbackState): void {
+    if (this.state !== next) {
+      this.state = next;
+      this.callbacks.onStateChange(next);
+    }
+  }
+}

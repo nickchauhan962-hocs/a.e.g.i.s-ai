@@ -109,6 +109,18 @@
             </button>
             <span class="acoustic-meter" id="acoustic-meter">AMP 0.00</span>
           </div>
+
+          <div class="audio-row">
+            <button type="button" class="hud-btn hud-btn-wide" id="btn-talkback-toggle">
+              [ TALKBACK: STANDBY ]
+            </button>
+            <button type="button" class="hud-btn hidden" id="btn-talkback-interrupt">
+              [ INTERRUPT ]
+            </button>
+          </div>
+          <div class="telemetry-meta">
+            <span class="meta-key" id="kokoro-status-badge">VOICE: LOADING...</span>
+          </div>
         </div>
       </section>
 
@@ -132,6 +144,17 @@
               <option value="Kore">VOICE: KORE</option>
             </select>
 
+            <select id="kokoro-voice-select" class="hud-select" aria-label="Kokoro Neural Voice">
+              <option value="af_heart" selected>KOKORO: AF_HEART</option>
+              <option value="am_fenrir">KOKORO: AM_FENRIR</option>
+              <option value="bm_george">KOKORO: BM_GEORGE</option>
+              <option value="af_bella">KOKORO: AF_BELLA</option>
+            </select>
+            <select id="stt-lang-select" class="hud-select" aria-label="Speech Recognition Language">
+              <option value="en-US" selected>STT: EN-US</option>
+              <option value="en-IN">STT: EN-IN</option>
+            </select>
+
             <button type="button" class="hud-btn active" id="btn-voice-toggle">
               [ AUDIO: ON ]
             </button>
@@ -144,6 +167,9 @@
             </button>
             <button type="button" class="hud-btn" id="btn-set-gemini-key">
               [ SET GEMINI KEY ]
+            </button>
+            <button type="button" class="hud-btn" id="btn-set-hf-token">
+              [ SET HF TOKEN ]
             </button>
           </div>
         </div>
@@ -172,6 +198,30 @@
           <div class="modal-actions">
             <button type="button" class="hud-btn" id="btn-cancel-gemini-key">[ CANCEL ]</button>
             <button type="button" class="hud-btn active" id="btn-save-gemini-key">[ SAVE &amp; ARM ]</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Chamfered Hugging Face Token Modal -->
+      <div class="hud-modal-backdrop hidden" id="hf-token-modal" role="dialog" aria-modal="true" aria-label="Hugging Face Read Token">
+        <div class="hud-modal chamfer-panel">
+          <div class="panel-header">
+            <span class="status-dot"></span>
+            <span class="panel-tag">HUGGING FACE FREE BRAIN TOKEN</span>
+          </div>
+          <p class="modal-desc">
+            ENTER YOUR FREE HUGGING FACE READ TOKEN FOR REAL-TIME VOICE TALKBACK (OR SET HF_TOKEN IN .env.local).
+          </p>
+          <input
+            type="password"
+            id="hf-token-input"
+            class="command-input modal-input"
+            placeholder="hf_..."
+            autocomplete="off"
+          />
+          <div class="modal-actions">
+            <button type="button" class="hud-btn" id="btn-cancel-hf-token">[ CANCEL ]</button>
+            <button type="button" class="hud-btn active" id="btn-save-hf-token">[ SAVE TOKEN ]</button>
           </div>
         </div>
       </div>

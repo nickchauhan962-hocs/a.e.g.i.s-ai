@@ -10,7 +10,9 @@
     "tauri": "tauri"
   },
   "dependencies": {
+    "@huggingface/inference": "^4.14.1",
     "@tauri-apps/api": "^2.13.0",
+    "kokoro-js": "^1.2.1",
     "three": "^0.187.0"
   },
   "devDependencies": {

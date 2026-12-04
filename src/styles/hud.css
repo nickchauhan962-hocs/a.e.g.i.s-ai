@@ -554,6 +554,10 @@ body.mode-cloud .hud-btn.active {
   backdrop-filter: blur(6px);
 }
 
+.hidden {
+  display: none !important;
+}
+
 .hud-modal-backdrop.hidden {
   display: none;
 }
