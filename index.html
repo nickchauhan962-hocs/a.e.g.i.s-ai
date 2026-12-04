@@ -120,6 +120,9 @@
           </div>
           <div class="telemetry-meta">
             <span class="meta-key" id="kokoro-status-badge">VOICE: LOADING...</span>
+            <button type="button" class="hud-btn" id="btn-command-center">
+              [ COMMAND CENTER ]
+            </button>
           </div>
         </div>
       </section>
@@ -160,6 +163,14 @@
             </button>
             <button type="button" class="hud-btn active" id="btn-vision-toggle">
               [ VISION: READY ]
+            </button>
+
+            <select id="tts-mode-select" class="hud-select" aria-label="Talkback TTS Mode">
+              <option value="cloud" selected>TTS: CLOUD FAST</option>
+              <option value="kokoro_local">TTS: KOKORO LOCAL</option>
+            </select>
+            <button type="button" class="hud-btn" id="btn-cloud-auth">
+              [ CLOUD ACCOUNT ]
             </button>
 
             <button type="button" class="hud-btn" id="btn-mic-toggle">
@@ -222,6 +233,60 @@
           <div class="modal-actions">
             <button type="button" class="hud-btn" id="btn-cancel-hf-token">[ CANCEL ]</button>
             <button type="button" class="hud-btn active" id="btn-save-hf-token">[ SAVE TOKEN ]</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Executive Command Center Modal -->
+      <div class="hud-modal-backdrop hidden" id="executive-modal" role="dialog" aria-modal="true" aria-label="A.E.G.I.S. Executive Command Center">
+        <div class="hud-modal chamfer-panel exec-modal">
+          <div class="panel-header">
+            <span class="status-dot"></span>
+            <span class="panel-tag">EXECUTIVE COMMAND CENTER</span>
+            <button type="button" class="gear-btn" id="btn-close-executive" aria-label="Close Command Center">✕</button>
+          </div>
+
+          <div class="exec-tabs" role="tablist">
+            <button type="button" class="hud-btn exec-tab-btn active" data-tab="overview">OVERVIEW</button>
+            <button type="button" class="hud-btn exec-tab-btn" data-tab="projects">PROJECTS</button>
+            <button type="button" class="hud-btn exec-tab-btn" data-tab="tasks">TASKS</button>
+            <button type="button" class="hud-btn exec-tab-btn" data-tab="goals">GOALS</button>
+            <button type="button" class="hud-btn exec-tab-btn" data-tab="decisions">DECISIONS</button>
+            <button type="button" class="hud-btn exec-tab-btn" data-tab="briefing">BRIEFING</button>
+          </div>
+
+          <div class="exec-tab-content" id="executive-tab-content"></div>
+        </div>
+      </div>
+
+      <!-- Cloud Account Sign-In Modal -->
+      <div class="hud-modal-backdrop hidden" id="cloud-auth-modal" role="dialog" aria-modal="true" aria-label="A.E.G.I.S. Cloud Sign-In">
+        <div class="hud-modal chamfer-panel">
+          <div class="panel-header">
+            <span class="status-dot"></span>
+            <span class="panel-tag">A.E.G.I.S. CLOUD ACCOUNT</span>
+          </div>
+          <p class="modal-desc" id="cloud-auth-status-desc">
+            SIGN IN TO SYNCHRONIZE YOUR OWNER PROFILE, MEMORY, AND EXECUTIVE WORKSPACE ACROSS DEVICES.
+          </p>
+          <input
+            type="email"
+            id="cloud-auth-email"
+            class="command-input modal-input"
+            placeholder="Email (optional for passcode mode)"
+            autocomplete="username"
+          />
+          <input
+            type="password"
+            id="cloud-auth-secret"
+            class="command-input modal-input"
+            placeholder="Passcode or Password"
+            autocomplete="current-password"
+          />
+          <div class="modal-actions">
+            <button type="button" class="hud-btn" id="btn-cloud-logout">[ SIGN OUT ]</button>
+            <button type="button" class="hud-btn" id="btn-cancel-cloud-auth">[ CLOSE ]</button>
+            <button type="button" class="hud-btn active" id="btn-submit-cloud-auth">[ SIGN IN ]</button>
           </div>
         </div>
       </div>

@@ -9,14 +9,17 @@ mod vision;
 
 use audio::listener::start_voice_listener;
 use audio::{emit_voice_state, AcousticEngineState};
-use brain::router::{emit_execution, process_directive, DirectiveResult};
+use brain::router::{
+    create_gemini_ephemeral_token_tauri, emit_execution, process_directive,
+    stream_brain_reply_tauri, BrainStreamMessage, DirectiveResult, GeminiEphemeralToken,
+};
 use guardrail::allowlist::AllowlistConfig;
 use serde::Serialize;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use storage::db::{AegisDb, AuditLogEntry};
+use storage::db::{AegisDb, AuditLogEntry, ExecutiveMemoryRecord};
 use sysinfo::{ProcessesToUpdate, System};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -40,6 +43,7 @@ struct AegisState {
     allowlist: Arc<Mutex<AllowlistConfig>>,
     allowlist_path: PathBuf,
     acoustic_state: Arc<AcousticEngineState>,
+    active_brain_request_id: Arc<AtomicU64>,
     db: AegisDb,
 }
 
@@ -222,6 +226,75 @@ async fn execute_directive(
 }
 
 #[tauri::command]
+async fn stream_brain_reply(
+    messages: Vec<BrainStreamMessage>,
+    request_id: u64,
+    system_context: Option<String>,
+    app: AppHandle,
+    state: State<'_, AegisState>,
+) -> Result<String, String> {
+    if request_id == 0 {
+        return Err("Invalid request_id".to_string());
+    }
+    state
+        .active_brain_request_id
+        .store(request_id, Ordering::Relaxed);
+    stream_brain_reply_tauri(
+        messages,
+        system_context,
+        &app,
+        &state.db,
+        request_id,
+        Arc::clone(&state.active_brain_request_id),
+    )
+    .await
+}
+
+#[tauri::command]
+async fn memory_list(state: State<'_, AegisState>) -> Result<Vec<ExecutiveMemoryRecord>, String> {
+    let db = state.db.clone();
+    tokio::task::spawn_blocking(move || db.list_executive_memory())
+        .await
+        .map_err(|e| format!("memory_list task failed: {}", e))?
+}
+
+#[tauri::command]
+async fn memory_upsert(
+    record: ExecutiveMemoryRecord,
+    state: State<'_, AegisState>,
+) -> Result<(), String> {
+    if record.id.trim().is_empty() || record.category.trim().is_empty() {
+        return Err("Invalid memory record".to_string());
+    }
+    let db = state.db.clone();
+    tokio::task::spawn_blocking(move || db.upsert_executive_memory(&record))
+        .await
+        .map_err(|e| format!("memory_upsert task failed: {}", e))?
+}
+
+#[tauri::command]
+async fn memory_delete(id: String, state: State<'_, AegisState>) -> Result<bool, String> {
+    if id.trim().is_empty() {
+        return Err("Invalid memory id".to_string());
+    }
+    let db = state.db.clone();
+    tokio::task::spawn_blocking(move || db.delete_executive_memory(&id))
+        .await
+        .map_err(|e| format!("memory_delete task failed: {}", e))?
+}
+
+#[tauri::command]
+fn cancel_brain_stream(state: State<'_, AegisState>) -> bool {
+    state.active_brain_request_id.store(0, Ordering::Relaxed);
+    true
+}
+
+#[tauri::command]
+async fn create_gemini_ephemeral_token() -> Result<GeminiEphemeralToken, String> {
+    create_gemini_ephemeral_token_tauri().await
+}
+
+#[tauri::command]
 async fn toggle_fullscreen(window: tauri::WebviewWindow) -> Result<bool, String> {
     let is_full = window.is_fullscreen().map_err(|e| e.to_string())?;
     let next = !is_full;
@@ -299,6 +372,7 @@ fn main() {
                 allowlist: Arc::clone(&allowlist_arc),
                 allowlist_path,
                 acoustic_state: Arc::clone(&acoustic_state),
+                active_brain_request_id: Arc::new(AtomicU64::new(0)),
                 db: db.clone(),
             });
 
@@ -469,6 +543,12 @@ fn main() {
             get_recent_audits,
             clear_conversation_history,
             execute_directive,
+            stream_brain_reply,
+            cancel_brain_stream,
+            create_gemini_ephemeral_token,
+            memory_list,
+            memory_upsert,
+            memory_delete,
             toggle_fullscreen
         ])
         .run(tauri::generate_context!())

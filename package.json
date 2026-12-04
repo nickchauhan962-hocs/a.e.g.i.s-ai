@@ -6,7 +6,10 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
+    "typecheck:server": "tsc -p tsconfig.server.json",
     "preview": "vite preview",
+    "start": "node server/index.ts",
+    "test": "node --test tests/executive.test.mjs tests/intelligence.test.mjs tests/barge-in.test.mjs tests/cloud.test.mjs",
     "tauri": "tauri"
   },
   "dependencies": {

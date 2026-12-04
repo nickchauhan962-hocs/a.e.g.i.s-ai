@@ -23,6 +23,21 @@ pub struct ConversationTurn {
     pub content: String,
 }
 
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExecutiveMemoryRecord {
+    pub id: String,
+    pub category: String,
+    pub key: String,
+    pub value: String,
+    pub summary: String,
+    pub confidence: String,
+    pub source: String,
+    pub tags_json: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
 #[derive(Clone)]
 pub struct AegisDb {
     conn: Arc<Mutex<Connection>>,
@@ -54,6 +69,20 @@ impl AegisDb {
                 role TEXT NOT NULL,
                 content TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS executive_memory (
+                id TEXT PRIMARY KEY,
+                category TEXT NOT NULL,
+                key_slug TEXT NOT NULL,
+                value_text TEXT NOT NULL,
+                summary_text TEXT NOT NULL,
+                confidence TEXT NOT NULL,
+                source TEXT NOT NULL,
+                tags_json TEXT NOT NULL DEFAULT '[]',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_exec_mem_category ON executive_memory(category);
             ",
         )
         .map_err(|e| format!("Failed to initialize SQLite tables: {}", e))?;
@@ -179,5 +208,89 @@ impl AegisDb {
         conn.execute("DELETE FROM conversation_history", [])
             .map_err(|e| format!("SQLite clear_conversation_history failed: {}", e))?;
         Ok(())
+    }
+
+    pub fn list_executive_memory(&self) -> Result<Vec<ExecutiveMemoryRecord>, String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "Failed to lock SQLite connection".to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, category, key_slug, value_text, summary_text, confidence, source, tags_json, created_at, updated_at
+                 FROM executive_memory
+                 ORDER BY updated_at DESC",
+            )
+            .map_err(|e| format!("SQLite prepare list_executive_memory failed: {}", e))?;
+
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(ExecutiveMemoryRecord {
+                    id: row.get(0)?,
+                    category: row.get(1)?,
+                    key: row.get(2)?,
+                    value: row.get(3)?,
+                    summary: row.get(4)?,
+                    confidence: row.get(5)?,
+                    source: row.get(6)?,
+                    tags_json: row.get(7)?,
+                    created_at: row.get(8)?,
+                    updated_at: row.get(9)?,
+                })
+            })
+            .map_err(|e| format!("SQLite query list_executive_memory failed: {}", e))?;
+
+        let mut out = Vec::new();
+        for item in rows {
+            if let Ok(rec) = item {
+                out.push(rec);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_executive_memory(&self, record: &ExecutiveMemoryRecord) -> Result<(), String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "Failed to lock SQLite connection".to_string())?;
+        conn.execute(
+            "INSERT INTO executive_memory (id, category, key_slug, value_text, summary_text, confidence, source, tags_json, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(id) DO UPDATE SET
+                category = excluded.category,
+                key_slug = excluded.key_slug,
+                value_text = excluded.value_text,
+                summary_text = excluded.summary_text,
+                confidence = excluded.confidence,
+                source = excluded.source,
+                tags_json = excluded.tags_json,
+                updated_at = excluded.updated_at",
+            params![
+                record.id,
+                record.category,
+                record.key,
+                record.value,
+                record.summary,
+                record.confidence,
+                record.source,
+                record.tags_json,
+                record.created_at,
+                record.updated_at,
+            ],
+        )
+        .map_err(|e| format!("SQLite upsert_executive_memory failed: {}", e))?;
+        Ok(())
+    }
+
+    pub fn delete_executive_memory(&self, id: &str) -> Result<bool, String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "Failed to lock SQLite connection".to_string())?;
+        let affected = conn
+            .execute("DELETE FROM executive_memory WHERE id = ?1", params![id])
+            .map_err(|e| format!("SQLite delete_executive_memory failed: {}", e))?;
+        Ok(affected > 0)
     }
 }

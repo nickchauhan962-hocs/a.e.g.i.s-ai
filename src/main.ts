@@ -7,19 +7,25 @@ import {
   type KokoroStatus,
   type TalkbackLang,
   type TalkbackState,
+  type TtsEngineMode,
 } from "./audio/FreeTalkbackEngine";
+import { VoiceOrchestrator } from "./audio/VoiceOrchestrator";
 import { GeminiLiveAudioEngine } from "./audio/GeminiLiveAudioEngine";
 import {
   getStoredHfToken,
   saveStoredHfToken,
+  streamBrainReply,
 } from "./brain/HuggingFaceBrain";
+import { AegisIntelligenceCore } from "./intelligence/AegisIntelligenceCore";
 import {
+  fetchGeminiEphemeralToken,
   GeminiLiveClient,
   type GeminiVoiceName,
   type LiveConnectionState,
   type LiveToolCall,
 } from "./brain/GeminiLiveClient";
 import { AegisHologram, type BrainMode } from "./engine/AegisHologram";
+import { ExecutiveDashboard } from "./ui/ExecutiveDashboard";
 import type { KokoroVoiceId } from "./workers/tts.worker";
 
 interface AegisTelemetryPayload {
@@ -62,7 +68,10 @@ class AegisApp {
   private hologram: AegisHologram;
   private acoustic: AcousticAnalyzer;
   private browserVoice: BrowserVoiceFallback | null = null;
+  private intelligence: AegisIntelligenceCore;
+  private dashboard: ExecutiveDashboard;
   private talkback: FreeTalkbackEngine;
+  private orchestrator: VoiceOrchestrator;
   private geminiAudio: GeminiLiveAudioEngine;
   private geminiLive: GeminiLiveClient;
 
@@ -82,6 +91,15 @@ class AegisApp {
   private kokoroStatusBadge = document.getElementById("kokoro-status-badge") as HTMLElement;
   private kokoroVoiceSelect = document.getElementById("kokoro-voice-select") as HTMLSelectElement;
   private sttLangSelect = document.getElementById("stt-lang-select") as HTMLSelectElement;
+  private ttsModeSelect = document.getElementById("tts-mode-select") as HTMLSelectElement;
+  private btnCloudAuth = document.getElementById("btn-cloud-auth") as HTMLButtonElement;
+  private cloudAuthModal = document.getElementById("cloud-auth-modal") as HTMLElement;
+  private cloudAuthStatusDesc = document.getElementById("cloud-auth-status-desc") as HTMLElement;
+  private cloudAuthEmail = document.getElementById("cloud-auth-email") as HTMLInputElement;
+  private cloudAuthSecret = document.getElementById("cloud-auth-secret") as HTMLInputElement;
+  private btnCloudLogout = document.getElementById("btn-cloud-logout") as HTMLButtonElement;
+  private btnCancelCloudAuth = document.getElementById("btn-cancel-cloud-auth") as HTMLButtonElement;
+  private btnSubmitCloudAuth = document.getElementById("btn-submit-cloud-auth") as HTMLButtonElement;
   private btnSetGeminiKey = document.getElementById("btn-set-gemini-key") as HTMLButtonElement;
   private btnSetHfToken = document.getElementById("btn-set-hf-token") as HTMLButtonElement;
   private hfTokenModal = document.getElementById("hf-token-modal") as HTMLElement;
@@ -122,6 +140,16 @@ class AegisApp {
   constructor() {
     this.hologram = new AegisHologram(this.stageEl);
     this.acoustic = new AcousticAnalyzer();
+    this.intelligence = new AegisIntelligenceCore();
+    void this.initIntelligenceAndAuth();
+    this.dashboard = new ExecutiveDashboard(this.intelligence, (summary) => {
+      this.showCaption(`A.E.G.I.S.: ${summary}`, true);
+      if (this.geminiLive.isConnected()) {
+        this.geminiLive.sendTextTurn(`Read this briefing concisely: ${summary}`);
+      } else {
+        this.browserVoice?.speakBrowserFallback(summary, this.voiceEnabled);
+      }
+    });
     this.geminiAudio = new GeminiLiveAudioEngine();
     this.talkback = new FreeTalkbackEngine({
       onStateChange: (state) => this.handleTalkbackStateChange(state),
@@ -142,15 +170,29 @@ class AegisApp {
       },
       onLog: (msg, amber) => this.appendLog(msg, amber),
       onTokenMissing: () => this.openHfTokenModal(),
+      intelligence: this.intelligence,
     });
     this.geminiLive = new GeminiLiveClient(this.geminiAudio, {
       onStateChange: (state) => this.handleLiveStateChange(state),
-      onInputTranscript: (chunk) => this.appendLog(`USER >> ${chunk}`),
+      onInputTranscript: (chunk) => {
+        this.appendLog(`USER >> ${chunk}`);
+      },
+      onInputTurnComplete: (fullTranscript) => {
+        void this.syncLiveSessionMemory(fullTranscript);
+      },
       onOutputTranscript: (chunk) => this.appendLog(`A.E.G.I.S. >> ${chunk}`, true),
       onLog: (msg, amber) => this.appendLog(msg, amber),
       onToolCall: (call) => this.handleLiveToolCall(call),
       onMicLevel: (rms) => this.acoustic.setLiveMicRms(rms),
     });
+    this.orchestrator = new VoiceOrchestrator(
+      this.acoustic,
+      this.geminiLive,
+      this.talkback,
+      {
+        onLog: (msg, amber) => this.appendLog(msg, amber),
+      }
+    );
 
     if (!isTauriEnv()) {
       this.browserVoice = new BrowserVoiceFallback({
@@ -204,7 +246,7 @@ class AegisApp {
     });
 
     this.btnTalkbackInterrupt.addEventListener("click", () => {
-      this.talkback.interrupt(true);
+      this.orchestrator.interrupt(true);
       this.showCaption("INTERRUPTED // LISTENING...");
     });
 
@@ -214,6 +256,69 @@ class AegisApp {
 
     this.sttLangSelect.addEventListener("change", () => {
       this.talkback.setLanguage(this.sttLangSelect.value as TalkbackLang);
+    });
+
+    this.ttsModeSelect.addEventListener("change", () => {
+      const mode = this.ttsModeSelect.value as TtsEngineMode;
+      this.talkback.setTtsMode(mode);
+      this.appendLog(
+        mode === "cloud"
+          ? "TALKBACK TTS // CLOUD FAST MODE ACTIVE (ZERO MODEL DOWNLOAD)."
+          : "TALKBACK TTS // KOKORO-82M LOCAL NEURAL VOICE ENABLED."
+      );
+    });
+
+    this.btnCloudAuth.addEventListener("click", () => {
+      this.settingsModal.classList.add("hidden");
+      void this.openCloudAuthModal();
+    });
+
+    this.btnCancelCloudAuth.addEventListener("click", () => {
+      this.cloudAuthModal.classList.add("hidden");
+    });
+
+    this.btnCloudLogout.addEventListener("click", async () => {
+      await fetch("/api/auth/logout", {
+        method: "POST",
+        credentials: "include",
+      }).catch(() => {});
+      this.btnCloudAuth.textContent = "[ CLOUD: SIGNED OUT ]";
+      this.cloudAuthStatusDesc.textContent = "SIGNED OUT OF CLOUD ACCOUNT.";
+      this.appendLog("CLOUD ACCOUNT // SIGNED OUT.");
+    });
+
+    this.btnSubmitCloudAuth.addEventListener("click", async () => {
+      const email = this.cloudAuthEmail.value.trim();
+      const secret = this.cloudAuthSecret.value;
+      const body = email
+        ? { email, password: secret, passcode: secret }
+        : { passcode: secret };
+      try {
+        const resp = await fetch("/api/auth/login", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          credentials: "include",
+          body: JSON.stringify(body),
+        });
+        const data = (await resp.json().catch(() => ({}))) as {
+          authenticated?: boolean;
+          user?: { email?: string; name?: string };
+          error?: string;
+        };
+        if (!resp.ok || !data.authenticated) {
+          this.cloudAuthStatusDesc.textContent =
+            data.error || "AUTHENTICATION FAILED.";
+          return;
+        }
+        this.cloudAuthSecret.value = "";
+        this.cloudAuthModal.classList.add("hidden");
+        this.btnCloudAuth.textContent = `[ CLOUD: ${(data.user?.name || "OWNER").toUpperCase()} ]`;
+        this.appendLog(`CLOUD ACCOUNT // SIGNED IN (${data.user?.email || "owner"}).`);
+        await this.intelligence.reloadFromStorage();
+      } catch (err: unknown) {
+        this.cloudAuthStatusDesc.textContent =
+          err instanceof Error ? err.message : "SIGN-IN FAILED.";
+      }
     });
 
     this.btnSetHfToken.addEventListener("click", () => {
@@ -261,12 +366,11 @@ class AegisApp {
     });
 
     this.btnSaveGeminiKey.addEventListener("click", () => {
-      const val = this.geminiKeyInput.value.trim();
-      if (val.length > 10) {
-        localStorage.setItem("aegis_gemini_api_key", val);
-        this.geminiKeyModal.classList.add("hidden");
-        void this.toggleGeminiLive(true);
-      }
+      this.geminiKeyModal.classList.add("hidden");
+      this.appendLog(
+        "SECURITY POLICY // SET GEMINI_API_KEY IN BACKEND .ENV INSTEAD OF BROWSER STORAGE.",
+        true
+      );
     });
 
     this.btnMicArmed.addEventListener("click", async () => {
@@ -275,6 +379,13 @@ class AegisApp {
       this.btnMicArmed.classList.toggle("active", this.micArmed);
       if (isTauriEnv()) {
         await invoke("set_mic_armed", { armed: this.micArmed }).catch(() => {});
+      }
+      if (this.talkback.isSupported()) {
+        if (this.micArmed) {
+          this.orchestrator.startFreeTalkback();
+        } else {
+          this.orchestrator.stopFreeTalkback();
+        }
       } else if (this.browserVoice) {
         if (this.micArmed) {
           this.browserVoice.startListening();
@@ -290,7 +401,7 @@ class AegisApp {
       this.btnVoiceToggle.classList.toggle("active", this.voiceEnabled);
       if (!this.voiceEnabled) {
         this.geminiAudio.flushPlayback();
-        this.talkback.interrupt(false);
+        this.orchestrator.interrupt(false);
         if (this.browserVoice) {
           this.browserVoice.interruptSpeech();
         } else if ("speechSynthesis" in window) {
@@ -314,7 +425,7 @@ class AegisApp {
     });
 
     this.btnMicToggle.addEventListener("click", async () => {
-      const active = await this.acoustic.toggleMic();
+      const active = await this.orchestrator.toggleVisualizerMic();
       this.btnMicToggle.textContent = active
         ? "[ FFT: LIVE MIC ]"
         : "[ FFT: PROCEDURAL ]";
@@ -335,29 +446,62 @@ class AegisApp {
         e.preventDefault();
         void this.triggerVoiceListen();
       } else if (e.key === "Escape") {
-        if (
-          this.talkback.getState() === "SPEAKING" ||
-          this.talkback.getState() === "THINKING"
-        ) {
-          this.talkback.interrupt(true);
+        this.dashboard.close();
+        const unified = this.orchestrator.getUnifiedState();
+        if (unified === "SPEAKING" || unified === "THINKING") {
+          this.orchestrator.interrupt(true);
           this.showCaption("INTERRUPTED // LISTENING...");
         }
       }
     });
   }
 
-  private getGeminiApiKey(): string {
-    return (
-      localStorage.getItem("aegis_gemini_api_key") ||
-      (import.meta.env.VITE_GEMINI_API_KEY as string | undefined) ||
-      ""
-    ).trim();
+  private async initIntelligenceAndAuth(): Promise<void> {
+    try {
+      await this.intelligence.init();
+      if (!isTauriEnv()) {
+        const resp = await fetch("/api/auth/me", { credentials: "include" }).catch(
+          () => null
+        );
+        if (resp && resp.ok) {
+          const data = (await resp.json()) as {
+            authenticated?: boolean;
+            user?: { name?: string };
+          };
+          if (data.authenticated) {
+            this.btnCloudAuth.textContent = `[ CLOUD: ${(data.user?.name || "OWNER").toUpperCase()} ]`;
+          }
+        }
+      }
+    } catch (err: unknown) {
+      if (err instanceof Error && err.message === "AUTH_REQUIRED") {
+        this.appendLog("CLOUD AUTH REQUIRED // SIGN IN TO SYNC MEMORY.", true);
+        void this.openCloudAuthModal();
+      }
+    }
+  }
+
+  private async openCloudAuthModal(): Promise<void> {
+    this.cloudAuthModal.classList.remove("hidden");
+    try {
+      const resp = await fetch("/api/auth/me", { credentials: "include" });
+      if (resp.ok) {
+        const data = (await resp.json()) as {
+          authenticated?: boolean;
+          user?: { email?: string; name?: string };
+        };
+        this.cloudAuthStatusDesc.textContent = data.authenticated
+          ? `SIGNED IN AS ${data.user?.name || "OWNER"} (${data.user?.email || "cloud"}).`
+          : "SIGN IN TO SYNCHRONIZE YOUR OWNER PROFILE, MEMORY, AND EXECUTIVE WORKSPACE ACROSS DEVICES.";
+      }
+    } catch {
+      // Ignore probe error
+    }
   }
 
   private openGeminiKeyModal(): void {
-    this.geminiKeyInput.value = this.getGeminiApiKey();
+    this.geminiKeyInput.value = "";
     this.geminiKeyModal.classList.remove("hidden");
-    this.geminiKeyInput.focus();
   }
 
   private openHfTokenModal(): void {
@@ -367,26 +511,24 @@ class AegisApp {
   }
 
   private toggleFreeTalkback(): void {
-    if (this.geminiLive.isConnected()) {
-      this.geminiLive.disconnect();
-    }
     const state = this.talkback.getState();
     if (state === "SPEAKING" || state === "THINKING") {
-      this.talkback.interrupt(true);
+      this.orchestrator.interrupt(true);
       this.showCaption("INTERRUPTED // LISTENING...");
       return;
     }
     if (this.talkback.isArmed()) {
-      this.talkback.stopListening();
+      this.orchestrator.stopFreeTalkback();
       this.showCaption("TALKBACK STANDBY");
     } else {
       this.browserVoice?.stopListening();
       this.browserVoice?.interruptSpeech();
-      this.talkback.startListening();
+      this.orchestrator.startFreeTalkback();
     }
   }
 
   private handleTalkbackStateChange(state: TalkbackState): void {
+    this.orchestrator.handleTalkbackState(state);
     const isActive = state !== "IDLE";
     this.btnTalkbackToggle.classList.toggle("active", isActive);
     this.btnTalkbackInterrupt.classList.toggle(
@@ -412,6 +554,10 @@ class AegisApp {
   }
 
   private handleKokoroStatus(status: KokoroStatus, progress?: number): void {
+    if (this.talkback.getTtsMode() === "cloud") {
+      this.kokoroStatusBadge.textContent = "VOICE: CLOUD FAST TTS";
+      return;
+    }
     if (status === "loading") {
       const pct = typeof progress === "number" ? ` ${progress}%` : "...";
       this.kokoroStatusBadge.textContent = `VOICE: KOKORO LOADING${pct}`;
@@ -422,30 +568,54 @@ class AegisApp {
     }
   }
 
+  private async syncLiveSessionMemory(fullTranscript: string): Promise<void> {
+    try {
+      const turn = await this.intelligence.prepareTurn(fullTranscript, {
+        spokenMode: true,
+        source: "gemini_live",
+      });
+      if (turn.storedMemories.length > 0 && this.geminiLive.isConnected()) {
+        const summaries = turn.storedMemories.map((m) => m.summary).join(" | ");
+        this.geminiLive.sendContextUpdate(
+          `[MEMORY UPDATE] Confirmed and persisted for owner: ${summaries}`
+        );
+      }
+    } catch {
+      // Non-fatal memory sync error
+    }
+  }
+
   private async toggleGeminiLive(forceConnect = false): Promise<void> {
     if (this.geminiLive.isConnected() && !forceConnect) {
-      this.geminiLive.disconnect();
-      this.acoustic.setExternalOutputAnalyser(null);
-      return;
-    }
-
-    const key = this.getGeminiApiKey();
-    if (!key) {
-      this.openGeminiKeyModal();
+      this.orchestrator.stopGeminiLive();
       return;
     }
 
     this.browserVoice?.stopListening();
     this.browserVoice?.interruptSpeech();
 
-    const model =
-      (import.meta.env.VITE_GEMINI_LIVE_MODEL as string | undefined) ||
-      "gemini-3.8-live";
-    const voice = (this.voiceSelect.value as GeminiVoiceName) || "Charon";
-    await this.geminiLive.connect(key, model, voice);
+    try {
+      const [session, liveInstruction] = await Promise.all([
+        fetchGeminiEphemeralToken(),
+        this.intelligence.buildLiveSessionSystemInstruction(),
+      ]);
+      const voice = (this.voiceSelect.value as GeminiVoiceName) || "Charon";
+      await this.orchestrator.startGeminiLive(
+        session.token,
+        session.model,
+        voice,
+        liveInstruction
+      );
+    } catch (err: unknown) {
+      const msg =
+        err instanceof Error ? err.message : "GEMINI_API_KEY missing in backend .env";
+      this.appendLog(`LIVE.AUTH // ${msg}`, true);
+      this.showCaption("SET GEMINI_API_KEY IN BACKEND .ENV FOR LIVE LINK", true);
+    }
   }
 
   private handleLiveStateChange(state: LiveConnectionState): void {
+    this.orchestrator.handleGeminiState(state);
     if (state === "OFFLINE") {
       this.btnLiveLink.textContent = "[ LIVE LINK: OFFLINE ]";
       this.btnLiveLink.classList.remove("active");
@@ -477,6 +647,21 @@ class AegisApp {
 
     if (call.name === "execute_os_action") {
       const directive = String(call.args.directive ?? "status");
+      const profile = await this.intelligence.getOwnerProfile();
+      const classification = this.intelligence.classifier.classify(directive);
+      const assessment = this.intelligence.guardrails.assess(
+        directive,
+        classification,
+        profile.constraints
+      );
+      if (assessment.requiresConfirmation) {
+        return {
+          allowed: false,
+          requiresConfirmation: true,
+          message: assessment.reason,
+          directive,
+        };
+      }
       if (isTauriEnv()) {
         const res = await invoke<DirectiveResult>("execute_directive", {
           directive,
@@ -532,18 +717,67 @@ class AegisApp {
       };
     }
 
+    if (call.name === "manage_executive_workspace") {
+      const op = String(call.args.operation ?? "daily_briefing");
+      const title = call.args.title ? String(call.args.title) : "";
+      const projectName = call.args.project_name
+        ? String(call.args.project_name)
+        : undefined;
+
+      if (op === "daily_briefing") {
+        const brief = await this.intelligence.briefing.buildDailyBriefing();
+        return { summary: brief.spokenSummary, briefing: brief };
+      }
+      if (op === "recommend_priority") {
+        const [projects, tasks, blockers] = await Promise.all([
+          this.intelligence.projects.listProjects(),
+          this.intelligence.tasks.listTasks(),
+          this.intelligence.blockers.listBlockers("open"),
+        ]);
+        return this.intelligence.recommender.recommendNext({
+          projects,
+          tasks,
+          blockers,
+        }) as unknown as Record<string, unknown>;
+      }
+      if (op === "list_projects") {
+        return { projects: await this.intelligence.projects.listProjects() };
+      }
+      if (op === "list_tasks") {
+        return { tasks: await this.intelligence.tasks.listTasks() };
+      }
+      if (op === "list_blockers") {
+        return { blockers: await this.intelligence.blockers.listBlockers("open") };
+      }
+      if (op === "add_task" && title) {
+        const created = await this.intelligence.tasks.createTask({
+          title,
+          projectName,
+          source: "gemini_live_tool",
+        });
+        this.intelligence.notifyChanged();
+        return created as unknown as Record<string, unknown>;
+      }
+      if (op === "complete_task" && title) {
+        const completed = await this.intelligence.tasks.completeTask(title);
+        this.intelligence.notifyChanged();
+        return { completed };
+      }
+      return { error: `Unsupported workspace operation: ${op}` };
+    }
+
     return { error: `Unknown tool: ${call.name}` };
   }
 
   private async triggerVoiceListen(): Promise<void> {
     this.hologram.triggerExecutePulse(1100);
 
-    if (this.getGeminiApiKey().length > 0 || this.geminiLive.isConnected()) {
+    if (this.geminiLive.isConnected()) {
       await this.toggleGeminiLive();
       return;
     }
 
-    if (this.talkback.isSupported() && !isTauriEnv()) {
+    if (this.talkback.isSupported()) {
       this.toggleFreeTalkback();
       return;
     }
@@ -616,6 +850,20 @@ class AegisApp {
     this.hologram.triggerExecutePulse(1400);
 
     if (this.geminiLive.isConnected() && !includeScreen) {
+      const turn = await this.intelligence.prepareTurn(directive, {
+        spokenMode: true,
+        source: "text_to_gemini_live",
+      });
+      if (turn.directReply) {
+        this.showCaption(`A.E.G.I.S.: ${turn.directReply}`, true);
+        return;
+      }
+      if (turn.storedMemories.length > 0) {
+        const summaries = turn.storedMemories.map((m) => m.summary).join(" | ");
+        this.geminiLive.sendContextUpdate(
+          `[MEMORY UPDATE] Confirmed and persisted for owner: ${summaries}`
+        );
+      }
       this.geminiLive.sendTextTurn(directive);
       return;
     }
@@ -628,20 +876,40 @@ class AegisApp {
       return;
     }
 
-    // Browser fallback response for spoken commands
-    const lower = directive.toLowerCase();
-    let reply = "A.E.G.I.S. listening. Set a valid Google AI Studio Gemini key in Settings for live conversational AI.";
-    if (/\b(time|clock)\b/.test(lower)) {
-      reply = `Current local time is ${new Date().toLocaleTimeString()}.`;
-    } else if (/\b(date|day|today)\b/.test(lower)) {
-      reply = `Today is ${new Date().toLocaleDateString()}.`;
-    } else if (/\b(status|diagnostic|diagnostics)\b/.test(lower)) {
-      reply = `Systems nominal. ${navigator.hardwareConcurrency || 4} logical cores online.`;
-    } else if (/^(hi|hello|hey)\b/.test(lower)) {
-      reply = "A.E.G.I.S. online and listening.";
+    // Browser intelligence core response (shared owner profile, memory, and streaming brain)
+    const turn = await this.intelligence.prepareTurn(directive, {
+      spokenMode: true,
+      source: "browser_directive",
+    });
+    if (turn.directReply) {
+      this.showCaption(`A.E.G.I.S.: ${turn.directReply}`, true);
+      this.browserVoice?.speakBrowserFallback(turn.directReply, this.voiceEnabled);
+      return;
     }
-    this.showCaption(`A.E.G.I.S.: ${reply}`, true);
-    this.browserVoice?.speakBrowserFallback(reply, this.voiceEnabled);
+
+    try {
+      let streamed = "";
+      await streamBrainReply({
+        messages: [{ role: "user", content: directive }],
+        systemContext: turn.systemPrompt,
+        onToken: (token) => {
+          streamed += token;
+          this.showCaption(`A.E.G.I.S.: ${streamed}`, true);
+        },
+      });
+      if (streamed.trim()) {
+        this.browserVoice?.speakBrowserFallback(streamed.trim(), this.voiceEnabled);
+        return;
+      }
+    } catch {
+      // Fall back to grounded local intelligence response below
+    }
+
+    const fallbackReply = await this.intelligence.buildGroundedFallbackResponse(
+      directive
+    );
+    this.showCaption(`A.E.G.I.S.: ${fallbackReply}`, true);
+    this.browserVoice?.speakBrowserFallback(fallbackReply, this.voiceEnabled);
   }
 
   private async initTelemetry(): Promise<void> {

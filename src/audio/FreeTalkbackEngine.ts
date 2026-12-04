@@ -3,16 +3,19 @@ import {
   trimConversationTurns,
   type BrainMessage,
 } from "../brain/HuggingFaceBrain";
+import { AegisIntelligenceCore } from "../intelligence/AegisIntelligenceCore";
 import type {
   KokoroVoiceId,
   TtsWorkerRequest,
   TtsWorkerResponse,
 } from "../workers/tts.worker";
 import { cleanTextForSpeech } from "./BrowserVoiceFallback";
+import { isLatencyDebugEnabled, VoiceLatencyTracker } from "./VoiceLatencyTracker";
 
 export type TalkbackLang = "en-US" | "en-IN";
 export type TalkbackState = "IDLE" | "LISTENING" | "THINKING" | "SPEAKING";
 export type KokoroStatus = "loading" | "ready" | "error";
+export type TtsEngineMode = "cloud" | "kokoro_local";
 
 export interface FreeTalkbackCallbacks {
   onStateChange: (state: TalkbackState) => void;
@@ -23,6 +26,7 @@ export interface FreeTalkbackCallbacks {
   onAmplitude: (amplitude: number, speaking: boolean) => void;
   onLog: (message: string, amber?: boolean) => void;
   onTokenMissing?: () => void;
+  intelligence?: AegisIntelligenceCore;
 }
 
 interface SpeechRecognitionAlt {
@@ -59,8 +63,11 @@ export class FreeTalkbackEngine {
   private callbacks: FreeTalkbackCallbacks;
   private worker: Worker | null = null;
   private kokoroStatus: KokoroStatus = "loading";
+  private ttsMode: TtsEngineMode = "cloud";
   private voice: KokoroVoiceId = "af_heart";
   private lang: TalkbackLang = "en-US";
+  private cloudMediaRecorder: MediaRecorder | null = null;
+  private cloudMicStream: MediaStream | null = null;
 
   private recognition: SpeechRecognitionInstance | null = null;
   private armed = false;
@@ -87,13 +94,35 @@ export class FreeTalkbackEngine {
   private fallbackAmpTimer: number | null = null;
   private fallbackUtteranceCount = 0;
   private activeUtterances = new Set<SpeechSynthesisUtterance>();
+  private bargeInStream: MediaStream | null = null;
+  private bargeInAnalyser: AnalyserNode | null = null;
+  private bargeInRafId: number | null = null;
+  private bargeInConsecutiveHits = 0;
+  private bargeInCooldownUntil = 0;
+  private latency = new VoiceLatencyTracker("FREE_TALKBACK");
+  private intelligence: AegisIntelligenceCore;
 
   constructor(callbacks: FreeTalkbackCallbacks) {
     this.callbacks = callbacks;
+    this.intelligence = callbacks.intelligence ?? new AegisIntelligenceCore();
     if ("speechSynthesis" in window) {
       window.speechSynthesis.getVoices();
     }
-    this.initWorker();
+    this.callbacks.onKokoroStatus("ready");
+  }
+
+  public setTtsMode(mode: TtsEngineMode): void {
+    this.ttsMode = mode;
+    if (mode === "kokoro_local" && !this.worker) {
+      this.kokoroStatus = "loading";
+      this.initWorker();
+    } else if (mode === "cloud") {
+      this.callbacks.onKokoroStatus("ready");
+    }
+  }
+
+  public getTtsMode(): TtsEngineMode {
+    return this.ttsMode;
   }
 
   private initWorker(): void {
@@ -136,12 +165,15 @@ export class FreeTalkbackEngine {
     }
 
     if (msg.type === "audio") {
-      console.info(
-        `[AEGIS TTS] Worker audio received id=${msg.id} size=${msg.blob.size} nextPlay=${this.nextExpectedPlayId}`
-      );
+      if (isLatencyDebugEnabled()) {
+        console.info(
+          `[AEGIS TTS] Worker audio received id=${msg.id} size=${msg.blob.size} nextPlay=${this.nextExpectedPlayId}`
+        );
+      }
       if (msg.id < this.nextExpectedPlayId) {
         return; // Stale chunk from interrupted turn
       }
+      this.latency.markFirstAudioChunk();
       this.pendingBlobs.set(msg.id, msg.blob);
       void this.drainAudioQueue();
       return;
@@ -158,7 +190,12 @@ export class FreeTalkbackEngine {
   }
 
   public isSupported(): boolean {
-    return Boolean(window.SpeechRecognition || window.webkitSpeechRecognition);
+    return Boolean(
+      window.SpeechRecognition ||
+        window.webkitSpeechRecognition ||
+        (typeof navigator.mediaDevices?.getUserMedia === "function" &&
+          typeof MediaRecorder !== "undefined")
+    );
   }
 
   public isArmed(): boolean {
@@ -193,13 +230,12 @@ export class FreeTalkbackEngine {
 
   public startListening(): boolean {
     this.unlockAudio();
+    this.latency.markMicCaptureStart();
     const Ctor = window.SpeechRecognition || window.webkitSpeechRecognition;
     if (!Ctor) {
-      this.callbacks.onLog(
-        "BROWSER STT UNAVAILABLE // USE CHROME OR EDGE FOR VOICE TALKBACK.",
-        true
-      );
-      return false;
+      this.armed = true;
+      void this.startCloudMediaRecorderStt();
+      return true;
     }
 
     this.armed = true;
@@ -231,6 +267,8 @@ export class FreeTalkbackEngine {
     this.armed = false;
     this.pausedForSpeech = false;
     this.activeListening = false;
+    this.stopBargeInMonitor();
+    this.stopCloudMediaRecorderStt();
     if (this.recognition) {
       try {
         this.recognition.stop();
@@ -316,6 +354,7 @@ export class FreeTalkbackEngine {
 
     // Cancel any previous reply without disarming continuous listening
     this.resetPlaybackState();
+    this.latency.markEndOfSpeech();
     const epoch = this.generationEpoch;
 
     // Echo prevention: pause SpeechRecognition while thinking/speaking
@@ -337,11 +376,33 @@ export class FreeTalkbackEngine {
     let sentFirstClause = false;
 
     try {
+      const turn = await this.intelligence.prepareTurn(trimmed, {
+        spokenMode: true,
+        source: "free_talkback",
+      });
+
+      if (epoch !== this.generationEpoch) return;
+
+      if (turn.directReply) {
+        this.latency.markFirstServerResponse();
+        this.callbacks.onAssistantToken(turn.directReply);
+        this.dispatchSentenceToTts(turn.directReply);
+        this.history = trimConversationTurns(
+          [...this.history, { role: "assistant", content: turn.directReply }],
+          10
+        );
+        this.streamFinished = true;
+        this.maybeFinishSpeakingTurn();
+        return;
+      }
+
       const reply = await streamBrainReply({
         messages: this.history,
         signal: abortController.signal,
+        systemContext: turn.systemPrompt,
         onToken: (token) => {
           if (epoch !== this.generationEpoch) return;
+          this.latency.markFirstServerResponse();
           fullAssistantText += token;
           sentenceBuffer += token;
           this.callbacks.onAssistantToken(fullAssistantText);
@@ -388,13 +449,29 @@ export class FreeTalkbackEngine {
       const message = err instanceof Error ? err.message : "Brain stream error";
       if (message === "HF_TOKEN_MISSING") {
         this.callbacks.onLog(
-          "HF_TOKEN MISSING // SET YOUR FREE HUGGING FACE READ TOKEN IN SETTINGS OR .env.local",
+          "BRAIN PROVIDER UNCONFIGURED // USING LOCAL GROUNDED RESPONSE.",
           true
         );
         this.callbacks.onTokenMissing?.();
       } else {
         this.callbacks.onLog(`BRAIN ERROR // ${message}`, true);
       }
+
+      const fallbackReply = await this.intelligence.buildGroundedFallbackResponse(
+        trimmed
+      );
+      if (epoch === this.generationEpoch && fallbackReply) {
+        this.callbacks.onAssistantToken(fallbackReply);
+        this.dispatchSentenceToTts(fallbackReply);
+        this.history = trimConversationTurns(
+          [...this.history, { role: "assistant", content: fallbackReply }],
+          10
+        );
+        this.streamFinished = true;
+        this.maybeFinishSpeakingTurn();
+        return;
+      }
+
       this.streamFinished = true;
       this.setState(this.armed ? "LISTENING" : "IDLE");
       this.resumeRecognitionIfArmed();
@@ -407,11 +484,49 @@ export class FreeTalkbackEngine {
 
     this.setState("SPEAKING");
 
+    if (this.ttsMode === "cloud") {
+      const id = this.nextSentenceId++;
+      const epoch = this.generationEpoch;
+      const signal = this.activeAbort?.signal;
+      void fetch("/api/tts", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "include",
+        body: JSON.stringify({ text: cleaned }),
+        signal,
+      })
+        .then(async (resp) => {
+          if (epoch !== this.generationEpoch) return;
+          if (!resp.ok) {
+            // Fall back cleanly to browser speechSynthesis when cloud TTS is unconfigured/unavailable
+            this.pendingBlobs.set(id, null);
+            this.speakWithBrowserFallback(cleaned);
+            void this.drainAudioQueue();
+            return;
+          }
+          const blob = await resp.blob();
+          if (epoch !== this.generationEpoch) return;
+          this.latency.markFirstAudioChunk();
+          this.pendingBlobs.set(id, blob);
+          void this.drainAudioQueue();
+        })
+        .catch((err: unknown) => {
+          if (err instanceof DOMException && err.name === "AbortError") return;
+          if (epoch !== this.generationEpoch) return;
+          this.pendingBlobs.set(id, null);
+          this.speakWithBrowserFallback(cleaned);
+          void this.drainAudioQueue();
+        });
+      return;
+    }
+
     if (this.kokoroStatus === "ready" && this.worker) {
       const id = this.nextSentenceId++;
-      console.info(
-        `[AEGIS TTS] Dispatching to Kokoro id=${id} voice=${this.voice}: "${cleaned}"`
-      );
+      if (isLatencyDebugEnabled()) {
+        console.info(
+          `[AEGIS TTS] Dispatching to Kokoro id=${id} voice=${this.voice} chars=${cleaned.length}`
+        );
+      }
       const msg: TtsWorkerRequest = {
         type: "speak",
         id,
@@ -421,9 +536,11 @@ export class FreeTalkbackEngine {
       this.worker.postMessage(msg);
     } else {
       // Automatic fallback to window.speechSynthesis while Kokoro ~86MB downloads
-      console.info(
-        `[AEGIS TTS] Kokoro status=${this.kokoroStatus}, using speechSynthesis: "${cleaned}"`
-      );
+      if (isLatencyDebugEnabled()) {
+        console.info(
+          `[AEGIS TTS] Kokoro status=${this.kokoroStatus}, using speechSynthesis chars=${cleaned.length}`
+        );
+      }
       this.speakWithBrowserFallback(cleaned);
     }
   }
@@ -462,9 +579,12 @@ export class FreeTalkbackEngine {
 
       const arrayBuffer = await blob.arrayBuffer();
       const audioBuffer = await this.audioCtx.decodeAudioData(arrayBuffer);
-      console.info(
-        `[AEGIS TTS] Playing Kokoro AudioBuffer duration=${audioBuffer.duration.toFixed(2)}s ctx=${this.audioCtx.state}`
-      );
+      if (isLatencyDebugEnabled()) {
+        console.info(
+          `[AEGIS TTS] Playing Kokoro AudioBuffer duration=${audioBuffer.duration.toFixed(2)}s ctx=${this.audioCtx.state}`
+        );
+      }
+      this.latency.markFirstAudiblePlayback();
 
       await new Promise<void>((resolve) => {
         if (!this.audioCtx) {
@@ -606,6 +726,7 @@ export class FreeTalkbackEngine {
     const hasMoreFallback = this.fallbackUtteranceCount > 0;
 
     if (this.streamFinished && !hasMoreKokoroAudio && !hasMoreFallback) {
+      this.latency.markResponseComplete();
       this.callbacks.onAmplitude(0, false);
       if (this.armed) {
         this.pausedForSpeech = false;
@@ -724,9 +845,152 @@ export class FreeTalkbackEngine {
     return recognition;
   }
 
+  private async startBargeInMonitor(): Promise<void> {
+    if (this.bargeInStream || !navigator.mediaDevices?.getUserMedia) return;
+    try {
+      this.bargeInStream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        },
+      });
+      if (!this.audioCtx) {
+        this.audioCtx = new AudioContext();
+      }
+      if (this.audioCtx.state === "suspended") {
+        await this.audioCtx.resume();
+      }
+      const source = this.audioCtx.createMediaStreamSource(this.bargeInStream);
+      this.bargeInAnalyser = this.audioCtx.createAnalyser();
+      this.bargeInAnalyser.fftSize = 256;
+      source.connect(this.bargeInAnalyser);
+
+      const data = new Uint8Array(this.bargeInAnalyser.frequencyBinCount);
+      const tick = () => {
+        if (!this.bargeInAnalyser || !this.armed) {
+          this.bargeInRafId = null;
+          return;
+        }
+        if (this.state === "SPEAKING" && performance.now() > this.bargeInCooldownUntil) {
+          this.bargeInAnalyser.getByteTimeDomainData(data);
+          let sum = 0;
+          for (let i = 0; i < data.length; i += 1) {
+            const v = (data[i] - 128) / 128;
+            sum += v * v;
+          }
+          const rms = Math.sqrt(sum / data.length);
+          if (rms > 0.09) {
+            this.bargeInConsecutiveHits += 1;
+            if (this.bargeInConsecutiveHits >= 4) {
+              this.bargeInConsecutiveHits = 0;
+              this.bargeInCooldownUntil = performance.now() + 700;
+              this.interrupt(true);
+            }
+          } else {
+            this.bargeInConsecutiveHits = 0;
+          }
+        } else {
+          this.bargeInConsecutiveHits = 0;
+        }
+        this.bargeInRafId = requestAnimationFrame(tick);
+      };
+      this.bargeInRafId = requestAnimationFrame(tick);
+    } catch {
+      // Barge-in monitor is optional; explicit interrupt remains available
+    }
+  }
+
+  private async startCloudMediaRecorderStt(): Promise<void> {
+    if (this.cloudMediaRecorder || !navigator.mediaDevices?.getUserMedia) return;
+    try {
+      this.cloudMicStream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        },
+      });
+      const chunks: Blob[] = [];
+      const recorder = new MediaRecorder(this.cloudMicStream);
+      this.cloudMediaRecorder = recorder;
+      this.setState("LISTENING");
+      this.callbacks.onLog("CLOUD STT ACTIVE (GROQ WHISPER) // SPEAK THEN STOP TALKBACK TO SEND.");
+
+      recorder.ondataavailable = (ev) => {
+        if (ev.data.size > 0) chunks.push(ev.data);
+      };
+      recorder.onstop = async () => {
+        const blob = new Blob(chunks, { type: recorder.mimeType || "audio/webm" });
+        if (blob.size < 512) return;
+        try {
+          const resp = await fetch("/api/stt", {
+            method: "POST",
+            headers: {
+              "Content-Type": blob.type || "audio/webm",
+              "X-Audio-Filename": "speech.webm",
+            },
+            credentials: "include",
+            body: blob,
+          });
+          if (!resp.ok) return;
+          const data = (await resp.json()) as { text?: string };
+          if (data.text?.trim()) {
+            this.callbacks.onFinalTranscript(data.text.trim());
+            void this.sendTurn(data.text.trim());
+          }
+        } catch {
+          // Non-fatal STT error
+        }
+      };
+      recorder.start();
+    } catch {
+      this.armed = false;
+      this.setState("IDLE");
+      this.callbacks.onLog("MICROPHONE PERMISSION DENIED FOR CLOUD STT.", true);
+    }
+  }
+
+  private stopCloudMediaRecorderStt(): void {
+    if (this.cloudMediaRecorder && this.cloudMediaRecorder.state !== "inactive") {
+      try {
+        this.cloudMediaRecorder.stop();
+      } catch {
+        // Ignore stop errors
+      }
+    }
+    this.cloudMediaRecorder = null;
+    if (this.cloudMicStream) {
+      for (const track of this.cloudMicStream.getTracks()) {
+        track.stop();
+      }
+      this.cloudMicStream = null;
+    }
+  }
+
+  private stopBargeInMonitor(): void {
+    if (this.bargeInRafId !== null) {
+      cancelAnimationFrame(this.bargeInRafId);
+      this.bargeInRafId = null;
+    }
+    this.bargeInAnalyser = null;
+    this.bargeInConsecutiveHits = 0;
+    if (this.bargeInStream) {
+      for (const track of this.bargeInStream.getTracks()) {
+        track.stop();
+      }
+      this.bargeInStream = null;
+    }
+  }
+
   private setState(next: TalkbackState): void {
     if (this.state !== next) {
       this.state = next;
+      if (next === "SPEAKING" && this.armed) {
+        void this.startBargeInMonitor();
+      } else if (next !== "SPEAKING") {
+        this.stopBargeInMonitor();
+      }
       this.callbacks.onStateChange(next);
     }
   }

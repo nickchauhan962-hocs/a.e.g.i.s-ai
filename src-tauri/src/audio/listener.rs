@@ -31,6 +31,9 @@ pub struct AudioSetupStatusEvent {
 pub trait SpeechTranscriber: Send + Sync {
     fn transcribe(&self, pcm_16khz: &[f32]) -> Result<String, String>;
     fn is_ready(&self) -> bool;
+    fn supports_wake_polling(&self) -> bool {
+        false
+    }
 }
 
 struct FallbackTranscriber;
@@ -97,6 +100,102 @@ impl SpeechTranscriber for WhisperTranscriber {
     fn is_ready(&self) -> bool {
         true
     }
+
+    fn supports_wake_polling(&self) -> bool {
+        true
+    }
+}
+
+struct GroqWhisperTranscriber {
+    api_key: String,
+}
+
+fn encode_pcm16_wav(pcm_16khz: &[f32]) -> Vec<u8> {
+    let data_len = (pcm_16khz.len() * 2) as u32;
+    let file_len = 36 + data_len;
+    let mut wav = Vec::with_capacity(44 + data_len as usize);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&file_len.to_le_bytes());
+    wav.extend_from_slice(b"WAVE");
+    wav.extend_from_slice(b"fmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes()); // PCM chunk size
+    wav.extend_from_slice(&1u16.to_le_bytes()); // PCM format
+    wav.extend_from_slice(&1u16.to_le_bytes()); // Mono
+    wav.extend_from_slice(&(TARGET_SAMPLE_RATE as u32).to_le_bytes());
+    wav.extend_from_slice(&((TARGET_SAMPLE_RATE * 2) as u32).to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes()); // Block align
+    wav.extend_from_slice(&16u16.to_le_bytes()); // Bits per sample
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_len.to_le_bytes());
+    for &sample in pcm_16khz {
+        let clamped = sample.clamp(-1.0, 1.0);
+        let i16_sample = (clamped * i16::MAX as f32) as i16;
+        wav.extend_from_slice(&i16_sample.to_le_bytes());
+    }
+    wav
+}
+
+impl SpeechTranscriber for GroqWhisperTranscriber {
+    fn transcribe(&self, pcm_16khz: &[f32]) -> Result<String, String> {
+        let wav_bytes = encode_pcm16_wav(pcm_16khz);
+        let boundary = "----AegisGroqWhisperBoundary7f9a";
+        let mut body = Vec::with_capacity(wav_bytes.len() + 512);
+
+        body.extend_from_slice(format!("--{}\r\n", boundary).as_bytes());
+        body.extend_from_slice(
+            b"Content-Disposition: form-data; name=\"model\"\r\n\r\nwhisper-large-v3-turbo\r\n",
+        );
+        body.extend_from_slice(format!("--{}\r\n", boundary).as_bytes());
+        body.extend_from_slice(
+            b"Content-Disposition: form-data; name=\"response_format\"\r\n\r\njson\r\n",
+        );
+        body.extend_from_slice(format!("--{}\r\n", boundary).as_bytes());
+        body.extend_from_slice(
+            b"Content-Disposition: form-data; name=\"file\"; filename=\"speech.wav\"\r\nContent-Type: audio/wav\r\n\r\n",
+        );
+        body.extend_from_slice(&wav_bytes);
+        body.extend_from_slice(format!("\r\n--{}--\r\n", boundary).as_bytes());
+
+        let api_key = self.api_key.clone();
+        let content_type = format!("multipart/form-data; boundary={}", boundary);
+
+        tauri::async_runtime::block_on(async move {
+            let client = reqwest::Client::builder()
+                .timeout(Duration::from_secs(15))
+                .build()
+                .map_err(|e| format!("STT HTTP client error: {}", e))?;
+
+            let resp = client
+                .post("https://api.groq.com/openai/v1/audio/transcriptions")
+                .bearer_auth(api_key.trim())
+                .header("Content-Type", content_type)
+                .body(body)
+                .send()
+                .await
+                .map_err(|e| format!("Groq STT request failed: {}", e))?;
+
+            if !resp.status().is_success() {
+                let status = resp.status();
+                let err_text = resp.text().await.unwrap_or_default();
+                return Err(format!("Groq STT error ({}): {}", status, err_text));
+            }
+
+            let json: serde_json::Value = resp
+                .json()
+                .await
+                .map_err(|e| format!("Groq STT JSON error: {}", e))?;
+            Ok(json
+                .get("text")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string())
+        })
+    }
+
+    fn is_ready(&self) -> bool {
+        true
+    }
 }
 
 pub fn create_transcriber() -> (Box<dyn SpeechTranscriber>, String) {
@@ -132,13 +231,23 @@ pub fn create_transcriber() -> (Box<dyn SpeechTranscriber>, String) {
 
     #[cfg(not(feature = "local-whisper"))]
     {
+        if let Ok(groq_key) = std::env::var("GROQ_API_KEY") {
+            if !groq_key.trim().is_empty() {
+                return (
+                    Box::new(GroqWhisperTranscriber {
+                        api_key: groq_key,
+                    }),
+                    "VOICE.STT ONLINE // GROQ WHISPER-LARGE-V3-TURBO FALLBACK ACTIVE (ALT+SPACE OR CORE CLICK).".to_string(),
+                );
+            }
+        }
         let note = if let Some(p) = found {
             format!(
-                "VOICE.STT STANDBY // WEIGHTS FOUND AT {} (BUILD WITH --FEATURES LOCAL-WHISPER TO ENABLE OFFLINE STT).",
+                "VOICE.STT STANDBY // WEIGHTS FOUND AT {} (BUILD WITH --FEATURES LOCAL-WHISPER OR SET GROQ_API_KEY).",
                 p.display()
             )
         } else {
-            "VOICE.STT STANDBY // PLACE GGML-TINY.EN.BIN IN MODELS/ FOR OFFLINE WHISPER STT. ALT+SPACE & TEXT CONSOLE ACTIVE.".to_string()
+            "VOICE.STT STANDBY // SET GROQ_API_KEY IN .ENV OR BUILD WITH --FEATURES LOCAL-WHISPER.".to_string()
         };
         (Box::new(FallbackTranscriber), note)
     }
@@ -299,7 +408,7 @@ pub fn start_voice_listener(
 
             // Stage A: Standby wake-word check every 450ms when speech energy is detected
             let mut enter_capture = manual;
-            if !enter_capture && transcriber.is_ready() && last_wake_check.elapsed() >= Duration::from_millis(450) {
+            if !enter_capture && transcriber.supports_wake_polling() && last_wake_check.elapsed() >= Duration::from_millis(450) {
                 last_wake_check = Instant::now();
                 let window: Vec<f32> = ring
                     .lock()
@@ -326,6 +435,20 @@ pub fn start_voice_listener(
             }
 
             if !enter_capture {
+                continue;
+            }
+
+            if !transcriber.is_ready() {
+                emit_setup_status(
+                    &app,
+                    "NATIVE WHISPER DISABLED // USE TALKBACK IN HUD OR REBUILD WITH --features local-whisper.",
+                );
+                let mode_now = brain_mode
+                    .lock()
+                    .map(|g| g.clone())
+                    .unwrap_or_else(|_| "LOCAL_CORE".to_string());
+                acoustic_state.set_state("IDLE");
+                emit_voice_state(&app, "IDLE", &mode_now);
                 continue;
             }
 

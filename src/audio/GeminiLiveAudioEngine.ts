@@ -36,7 +36,7 @@ class AegisPcmCaptureProcessor extends AudioWorkletProcessor {
       this._phase -= consumed;
     }
 
-    if (outSamples.length >= 640) {
+    if (outSamples.length >= 320) {
       const int16 = new Int16Array(outSamples.length);
       let sumSq = 0;
       for (let i = 0; i < outSamples.length; i++) {
@@ -87,18 +87,79 @@ export class GeminiLiveAudioEngine {
   private nextPlayTime = 0;
 
   private onMicChunk: ((base64Pcm: string, rms: number) => void) | null = null;
-  private onBargeIn: (() => void) | null = null;
+  private onBargeIn: ((stoppedSources: number) => void) | null = null;
+  private onBargeInOnset: ((active: boolean, rms: number) => void) | null = null;
+  private onFirstAudiblePlayback: (() => void) | null = null;
+  private onPlaybackDrain: (() => void) | null = null;
   private bargeInCooldownUntil = 0;
+  private bargeInWindow: boolean[] = [];
+  private audioEpoch = 0;
+
+  private readonly bargeInRmsThreshold = 0.055;
+  private readonly bargeInRequiredFrames = 3;
+  private readonly bargeInWindowSize = 4;
 
   public async start(
     onMicChunk: (base64Pcm: string, rms: number) => void,
-    onBargeIn?: () => void
+    onBargeIn?: (stoppedSources: number) => void,
+    onFirstAudiblePlayback?: () => void,
+    onPlaybackDrain?: () => void,
+    onBargeInOnset?: (active: boolean, rms: number) => void
   ): Promise<void> {
     this.onMicChunk = onMicChunk;
     this.onBargeIn = onBargeIn ?? null;
+    this.onBargeInOnset = onBargeInOnset ?? null;
+    this.onFirstAudiblePlayback = onFirstAudiblePlayback ?? null;
+    this.onPlaybackDrain = onPlaybackDrain ?? null;
 
     await this.ensurePlaybackContext();
     await this.startMicCapture();
+  }
+
+  /**
+   * Evaluates a single 20ms mic RMS frame during playback using a 3-of-4
+   * sliding window (60-80ms). Rejects single-frame echo spikes while
+   * tolerating one 20ms consonant dip during natural interrupting speech.
+   */
+  public evaluateBargeInFrame(rms: number, nowMs = performance.now()): boolean {
+    if (this.activeSources.size === 0 || nowMs <= this.bargeInCooldownUntil) {
+      if (this.bargeInWindow.length > 0) {
+        this.bargeInWindow = [];
+        this.onBargeInOnset?.(false, rms);
+      }
+      return false;
+    }
+
+    const qualified = rms > this.bargeInRmsThreshold;
+    const hadAnyQualified = this.bargeInWindow.some(Boolean);
+    if (qualified && !hadAnyQualified) {
+      this.onBargeInOnset?.(true, rms);
+    }
+
+    this.bargeInWindow.push(qualified);
+    if (this.bargeInWindow.length > this.bargeInWindowSize) {
+      this.bargeInWindow.shift();
+    }
+
+    let hitCount = 0;
+    for (const hit of this.bargeInWindow) {
+      if (hit) hitCount += 1;
+    }
+
+    if (hitCount >= this.bargeInRequiredFrames) {
+      this.bargeInWindow = [];
+      this.bargeInCooldownUntil = nowMs + 500;
+      const stopped = this.flushPlayback();
+      this.onBargeIn?.(stopped);
+      return true;
+    }
+
+    if (!this.bargeInWindow.some(Boolean) && hadAnyQualified) {
+      this.bargeInWindow = [];
+      this.onBargeInOnset?.(false, rms);
+    }
+
+    return false;
   }
 
   private async ensurePlaybackContext(): Promise<void> {
@@ -152,16 +213,7 @@ export class GeminiLiveAudioEngine {
     this.workletNode.port.onmessage = (event: MessageEvent<{ buffer: ArrayBuffer; rms: number }>) => {
       const { buffer, rms } = event.data;
 
-      // Local barge-in detection if user speaks clearly while audio is playing
-      if (
-        this.activeSources.size > 0 &&
-        rms > 0.085 &&
-        performance.now() > this.bargeInCooldownUntil
-      ) {
-        this.bargeInCooldownUntil = performance.now() + 500;
-        this.flushPlayback();
-        this.onBargeIn?.();
-      }
+      this.evaluateBargeInFrame(rms);
 
       const b64 = arrayBufferToBase64(buffer);
       this.onMicChunk?.(b64, rms);
@@ -180,6 +232,10 @@ export class GeminiLiveAudioEngine {
 
     if (this.playbackCtx.state === "suspended") {
       void this.playbackCtx.resume();
+    }
+
+    if (this.playbackGain.gain.value < 0.99) {
+      this.playbackGain.gain.setValueAtTime(1.0, this.playbackCtx.currentTime);
     }
 
     const int16 = base64ToInt16Array(base64Pcm);
@@ -202,16 +258,30 @@ export class GeminiLiveAudioEngine {
       this.nextPlayTime = now + 0.02;
     }
 
+    const wasIdle = this.activeSources.size === 0;
+    const epoch = this.audioEpoch;
     source.start(this.nextPlayTime);
     this.nextPlayTime += audioBuffer.duration;
     this.activeSources.add(source);
+    if (wasIdle) {
+      this.onFirstAudiblePlayback?.();
+    }
 
     source.onended = () => {
       this.activeSources.delete(source);
+      if (epoch === this.audioEpoch && this.activeSources.size === 0) {
+        this.onPlaybackDrain?.();
+      }
     };
   }
 
-  public flushPlayback(): void {
+  public flushPlayback(): number {
+    this.audioEpoch += 1;
+    this.bargeInWindow = [];
+    if (this.playbackGain && this.playbackCtx) {
+      this.playbackGain.gain.setValueAtTime(0, this.playbackCtx.currentTime);
+    }
+    const stoppedCount = this.activeSources.size;
     for (const src of this.activeSources) {
       try {
         src.stop();
@@ -222,6 +292,7 @@ export class GeminiLiveAudioEngine {
     }
     this.activeSources.clear();
     this.nextPlayTime = 0;
+    return stoppedCount;
   }
 
   public isPlayingAudio(): boolean {

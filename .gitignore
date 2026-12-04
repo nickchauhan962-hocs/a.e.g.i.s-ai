@@ -1,10 +1,13 @@
 # Dependencies & build artifacts
 node_modules/
 dist/
+dist-server/
 src-tauri/target/
 
 # Secrets & local runtime state
 .env
+.env.local
+.aegis-cloud-data/
 *.db
 *.sqlite
 aegis_allowlist.json

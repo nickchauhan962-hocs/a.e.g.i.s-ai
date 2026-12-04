@@ -1,14 +1,12 @@
-import { InferenceClient } from "@huggingface/inference";
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 
 export interface BrainMessage {
   role: "user" | "assistant" | "system";
   content: string;
 }
 
-export const DEFAULT_HF_MODEL =
-  import.meta.env.VITE_HF_CHAT_MODEL || "meta-llama/Llama-3.1-8B-Instruct";
-
-export const HF_TOKEN_STORAGE_KEY = "aegis_hf_token";
+export const DEFAULT_HF_MODEL = "meta-llama/Llama-3.1-8B-Instruct";
 
 export const AEGIS_SPOKEN_SYSTEM_PROMPT = [
   "You are A.E.G.I.S., an autonomous executive AI assistant speaking aloud in real time.",
@@ -19,23 +17,11 @@ export const AEGIS_SPOKEN_SYSTEM_PROMPT = [
 ].join(" ");
 
 export function getStoredHfToken(): string {
-  const envToken = (import.meta.env.VITE_HF_TOKEN || "").trim();
-  if (envToken) return envToken;
-  if (typeof window !== "undefined" && window.localStorage) {
-    return (window.localStorage.getItem(HF_TOKEN_STORAGE_KEY) || "").trim();
-  }
   return "";
 }
 
-export function saveStoredHfToken(token: string): void {
-  if (typeof window !== "undefined" && window.localStorage) {
-    const trimmed = token.trim();
-    if (trimmed) {
-      window.localStorage.setItem(HF_TOKEN_STORAGE_KEY, trimmed);
-    } else {
-      window.localStorage.removeItem(HF_TOKEN_STORAGE_KEY);
-    }
-  }
+export function saveStoredHfToken(_token: string): void {
+  // Intentionally a no-op: API credentials must remain in backend .env / Rust process.
 }
 
 export function trimConversationTurns(
@@ -50,92 +36,101 @@ export interface StreamBrainOptions {
   messages: BrainMessage[];
   signal?: AbortSignal;
   model?: string;
+  systemContext?: string;
   onToken: (token: string) => void;
+}
+
+let nextTauriRequestId = 1;
+
+interface TauriBrainTokenPayload {
+  requestId: number;
+  token: string;
+  done: boolean;
 }
 
 export async function streamBrainReply(
   options: StreamBrainOptions
 ): Promise<string> {
-  const { messages, signal, model = DEFAULT_HF_MODEL, onToken } = options;
+  const {
+    messages,
+    signal,
+    model = DEFAULT_HF_MODEL,
+    systemContext,
+    onToken,
+  } = options;
   const recentMessages = trimConversationTurns(messages, 10);
 
-  // 1. Try Vite dev middleware (/api/brain) first so HF_TOKEN stays server-side in .env.local
-  try {
-    const response = await fetch("/api/brain", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ messages: recentMessages, model }),
-      signal,
-    });
-
-    if (response.ok && response.body) {
-      const reader = response.body.getReader();
-      const decoder = new TextDecoder();
-      let fullText = "";
-
-      while (true) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        if (value) {
-          const chunk = decoder.decode(value, { stream: true });
-          if (chunk) {
-            fullText += chunk;
-            onToken(chunk);
-          }
+  // 1. Tauri Desktop path: stream via Rust backend so API keys never enter WebView
+  if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+    const requestId = nextTauriRequestId++;
+    let fullText = "";
+    const unlisten = await listen<TauriBrainTokenPayload>(
+      "aegis-brain-token",
+      (event) => {
+        if (event.payload.requestId !== requestId) return;
+        if (event.payload.token) {
+          fullText += event.payload.token;
+          onToken(event.payload.token);
         }
       }
+    );
 
-      const trailing = decoder.decode();
-      if (trailing) {
-        fullText += trailing;
-        onToken(trailing);
-      }
+    const onAbort = () => {
+      void invoke("cancel_brain_stream").catch(() => {});
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
 
-      return fullText;
+    try {
+      const reply = await invoke<string>("stream_brain_reply", {
+        messages: recentMessages,
+        requestId,
+        systemContext,
+      });
+      return fullText || reply;
+    } finally {
+      signal?.removeEventListener("abort", onAbort);
+      unlisten();
     }
-
-    // If /api/brain exists and explicitly rejected for missing token, fall through to client token if any.
-    if (response.status !== 404 && response.status !== 405 && response.status !== 401) {
-      const errText = await response.text().catch(() => "");
-      throw new Error(errText || `Brain route failed (${response.status})`);
-    }
-  } catch (err: unknown) {
-    if (err instanceof DOMException && err.name === "AbortError") {
-      throw err;
-    }
-    // Fall through to direct browser InferenceClient for static/Tauri builds.
   }
 
-  // 2. Direct browser / Tauri fallback using VITE_HF_TOKEN or localStorage
-  const clientToken = getStoredHfToken();
-  if (!clientToken) {
+  // 2. Browser dev/server path: stream via /api/brain so keys remain server-side in .env
+  const response = await fetch("/api/brain", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    credentials: "include",
+    body: JSON.stringify({ messages: recentMessages, model, systemContext }),
+    signal,
+  });
+
+  if (response.status === 401) {
     throw new Error("HF_TOKEN_MISSING");
   }
 
-  const client = new InferenceClient(clientToken);
-  const stream = client.chatCompletionStream(
-    {
-      model,
-      messages: [
-        { role: "system", content: AEGIS_SPOKEN_SYSTEM_PROMPT },
-        ...recentMessages,
-      ],
-      max_tokens: 220,
-      temperature: 0.7,
-    },
-    { signal }
-  );
+  if (!response.ok || !response.body) {
+    const errText = await response.text().catch(() => "");
+    throw new Error(errText || `Brain route failed (${response.status})`);
+  }
 
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
   let fullText = "";
-  for await (const chunk of stream) {
-    if (signal?.aborted) {
-      break;
+
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    if (value) {
+      const chunk = decoder.decode(value, { stream: true });
+      if (chunk) {
+        fullText += chunk;
+        onToken(chunk);
+      }
     }
-    const delta = chunk.choices?.[0]?.delta?.content ?? "";
-    if (delta) {
-      fullText += delta;
-      onToken(delta);
-    }
+  }
+
+  const trailing = decoder.decode();
+  if (trailing) {
+    fullText += trailing;
+    onToken(trailing);
   }
 
   return fullText;

@@ -10,6 +10,7 @@ use crate::vision::screen_capture::{
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::env;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager};
@@ -717,6 +718,264 @@ pub async fn query_cloud_uplink(
     Ok(reply.trim().to_string())
 }
 
+#[derive(Clone, Deserialize)]
+pub struct BrainStreamMessage {
+    pub role: String,
+    pub content: String,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrainTokenEvent {
+    pub request_id: u64,
+    pub token: String,
+    pub done: bool,
+}
+
+fn emit_brain_token(app: &AppHandle, request_id: u64, token: &str, done: bool) {
+    let payload = BrainTokenEvent {
+        request_id,
+        token: token.to_string(),
+        done,
+    };
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.emit("aegis-brain-token", &payload);
+    } else {
+        let _ = app.emit("aegis-brain-token", &payload);
+    }
+}
+
+pub async fn stream_brain_reply_tauri(
+    messages: Vec<BrainStreamMessage>,
+    system_context: Option<String>,
+    app: &AppHandle,
+    db: &AegisDb,
+    request_id: u64,
+    active_request_id: Arc<AtomicU64>,
+) -> Result<String, String> {
+    if messages.is_empty() || messages.len() > 50 {
+        return Err("Invalid messages payload".to_string());
+    }
+    let openrouter_key = env::var("OPENROUTER_API_KEY").unwrap_or_default();
+    let groq_key = env::var("GROQ_API_KEY").unwrap_or_default();
+    let hf_token = env::var("HF_TOKEN").unwrap_or_default();
+
+    let (endpoint, api_key, model, extra_headers): (&str, String, String, bool) =
+        if !openrouter_key.trim().is_empty() {
+            (
+                "https://openrouter.ai/api/v1/chat/completions",
+                openrouter_key.trim().to_string(),
+                env::var("OPENROUTER_FREE_MODEL")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "openrouter/free".to_string()),
+                true,
+            )
+        } else if !groq_key.trim().is_empty() {
+            (
+                "https://api.groq.com/openai/v1/chat/completions",
+                groq_key.trim().to_string(),
+                env::var("GROQ_CHAT_MODEL")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "openai/gpt-oss-20b".to_string()),
+                false,
+            )
+        } else if !hf_token.trim().is_empty() {
+            (
+                "https://router.huggingface.co/v1/chat/completions",
+                hf_token.trim().to_string(),
+                env::var("HF_CHAT_MODEL")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "meta-llama/Llama-3.1-8B-Instruct".to_string()),
+                false,
+            )
+        } else {
+            return Err("HF_TOKEN_MISSING".to_string());
+        };
+
+    let base_prompt = "You are A.E.G.I.S. (Autonomous Executive Guardrail & Intelligence System), speaking aloud in real time. Speak like a sharp, composed executive assistant using natural contractions. Keep replies concise (1 to 3 spoken sentences) unless the owner explicitly asks for detail. Never output markdown, bullet points, numbered lists, asterisks, hashtags, backticks, emojis, or URLs.";
+    let system_prompt = match system_context {
+        Some(ctx) if !ctx.trim().is_empty() => {
+            let capped: String = ctx.trim().chars().take(4000).collect();
+            format!("{}\n\n{}", base_prompt, capped)
+        }
+        _ => base_prompt.to_string(),
+    };
+
+    let mut api_messages = vec![serde_json::json!({
+        "role": "system",
+        "content": system_prompt,
+    })];
+    let recent: Vec<&BrainStreamMessage> = messages
+        .iter()
+        .filter(|m| m.role != "system")
+        .rev()
+        .take(20)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    for m in &recent {
+        api_messages.push(serde_json::json!({
+            "role": m.role,
+            "content": m.content,
+        }));
+    }
+
+    let mut body = serde_json::json!({
+        "model": model,
+        "messages": api_messages,
+        "stream": true,
+        "max_tokens": 180,
+        "temperature": 0.7,
+    });
+    if model.contains("gpt-oss") {
+        body["reasoning_effort"] = serde_json::json!("low");
+    }
+
+    let client = Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|e| format!("HTTP client error: {}", e))?;
+
+    let mut req = client.post(endpoint).bearer_auth(&api_key).json(&body);
+    if extra_headers {
+        req = req
+            .header("HTTP-Referer", "https://aegis.local")
+            .header("X-Title", "A.E.G.I.S. Desktop HUD");
+    }
+
+    let mut resp = req
+        .send()
+        .await
+        .map_err(|e| format!("Brain stream request failed: {}", e))?;
+
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let err_text = resp.text().await.unwrap_or_default();
+        return Err(format!("Brain error ({}): {}", status, err_text));
+    }
+
+    let mut sse_buffer = String::new();
+    let mut full_reply = String::new();
+
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("Stream read error: {}", e))?
+    {
+        if active_request_id.load(Ordering::Relaxed) != request_id {
+            break;
+        }
+        sse_buffer.push_str(&String::from_utf8_lossy(&chunk));
+
+        while let Some(pos) = sse_buffer.find('\n') {
+            if active_request_id.load(Ordering::Relaxed) != request_id {
+                break;
+            }
+            let line = sse_buffer[..pos].trim().to_string();
+            sse_buffer = sse_buffer[pos + 1..].to_string();
+            if !line.starts_with("data:") {
+                continue;
+            }
+            let payload = line[5..].trim();
+            if payload.is_empty() || payload == "[DONE]" {
+                continue;
+            }
+            if let Ok(json) = serde_json::from_str::<serde_json::Value>(payload) {
+                if let Some(delta) = json
+                    .pointer("/choices/0/delta/content")
+                    .and_then(|v| v.as_str())
+                {
+                    if !delta.is_empty() {
+                        full_reply.push_str(delta);
+                        emit_brain_token(app, request_id, delta, false);
+                    }
+                }
+            }
+        }
+    }
+
+    if active_request_id.load(Ordering::Relaxed) == request_id {
+        emit_brain_token(app, request_id, "", true);
+        if !full_reply.trim().is_empty() {
+            if let Some(last_user) = recent.iter().rev().find(|m| m.role == "user") {
+                let db_save = db.clone();
+                let user_text = last_user.content.clone();
+                let assistant_text = full_reply.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = db_save.append_message("user", &user_text);
+                    let _ = db_save.append_message("assistant", &assistant_text);
+                })
+                .await;
+            }
+        }
+    }
+
+    Ok(full_reply)
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GeminiEphemeralToken {
+    pub token: String,
+    pub model: String,
+}
+
+pub async fn create_gemini_ephemeral_token_tauri() -> Result<GeminiEphemeralToken, String> {
+    let api_key = env::var("GEMINI_API_KEY")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "GEMINI_API_KEY is not configured in .env".to_string())?;
+
+    let now = chrono::Utc::now();
+    let expire_time = (now + chrono::Duration::minutes(30)).to_rfc3339();
+    let new_session_expire_time = (now + chrono::Duration::seconds(60)).to_rfc3339();
+
+    let client = Client::builder()
+        .timeout(Duration::from_secs(15))
+        .build()
+        .map_err(|e| format!("HTTP client error: {}", e))?;
+
+    let resp = client
+        .post("https://generativelanguage.googleapis.com/v1alpha/auth_tokens")
+        .header("x-goog-api-key", api_key.trim())
+        .json(&serde_json::json!({
+            "uses": 1,
+            "expireTime": expire_time,
+            "newSessionExpireTime": new_session_expire_time,
+        }))
+        .send()
+        .await
+        .map_err(|e| format!("Failed to mint Gemini ephemeral token: {}", e))?;
+
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let err_text = resp.text().await.unwrap_or_default();
+        return Err(format!("Gemini auth_tokens error ({}): {}", status, err_text));
+    }
+
+    let json: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("Invalid auth_tokens JSON: {}", e))?;
+    let token = json
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "No ephemeral token returned by Gemini API".to_string())?;
+
+    let model = env::var("GEMINI_LIVE_MODEL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "gemini-3.8-live".to_string());
+
+    Ok(GeminiEphemeralToken { token, model })
+}
+
 /// Async multimodal OpenRouter vision request with in-memory Base64 JPEG payload.
 pub async fn query_cloud_vision(
     prompt: &str,
@@ -812,4 +1071,262 @@ pub async fn query_cloud_vision(
         .unwrap_or_else(|| "NO OPTICAL ANALYSIS PAYLOAD RETURNED.".to_string());
 
     Ok(reply.trim().to_string())
+}
+
+#[derive(Clone, Deserialize)]
+pub struct BrainStreamMessage {
+    pub role: String,
+    pub content: String,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrainTokenEvent {
+    pub request_id: u64,
+    pub token: String,
+    pub done: bool,
+}
+
+fn emit_brain_token(app: &AppHandle, request_id: u64, token: &str, done: bool) {
+    let payload = BrainTokenEvent {
+        request_id,
+        token: token.to_string(),
+        done,
+    };
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.emit("aegis-brain-token", &payload);
+    } else {
+        let _ = app.emit("aegis-brain-token", &payload);
+    }
+}
+
+pub async fn stream_brain_reply_tauri(
+    messages: Vec<BrainStreamMessage>,
+    system_context: Option<String>,
+    app: &AppHandle,
+    db: &AegisDb,
+    request_id: u64,
+    active_request_id: Arc<AtomicU64>,
+) -> Result<String, String> {
+    if messages.is_empty() || messages.len() > 50 {
+        return Err("Invalid messages payload".to_string());
+    }
+    let openrouter_key = env::var("OPENROUTER_API_KEY").unwrap_or_default();
+    let groq_key = env::var("GROQ_API_KEY").unwrap_or_default();
+    let hf_token = env::var("HF_TOKEN").unwrap_or_default();
+
+    let (endpoint, api_key, model, extra_headers): (&str, String, String, bool) =
+        if !openrouter_key.trim().is_empty() {
+            (
+                "https://openrouter.ai/api/v1/chat/completions",
+                openrouter_key.trim().to_string(),
+                env::var("OPENROUTER_FREE_MODEL")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "openrouter/free".to_string()),
+                true,
+            )
+        } else if !groq_key.trim().is_empty() {
+            (
+                "https://api.groq.com/openai/v1/chat/completions",
+                groq_key.trim().to_string(),
+                env::var("GROQ_CHAT_MODEL")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "openai/gpt-oss-20b".to_string()),
+                false,
+            )
+        } else if !hf_token.trim().is_empty() {
+            (
+                "https://router.huggingface.co/v1/chat/completions",
+                hf_token.trim().to_string(),
+                env::var("HF_CHAT_MODEL")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "meta-llama/Llama-3.1-8B-Instruct".to_string()),
+                false,
+            )
+        } else {
+            return Err("HF_TOKEN_MISSING".to_string());
+        };
+
+    let base_prompt = "You are A.E.G.I.S. (Autonomous Executive Guardrail & Intelligence System), speaking aloud in real time. Speak like a sharp, composed executive assistant using natural contractions. Keep replies concise (1 to 3 spoken sentences) unless the owner explicitly asks for detail. Never output markdown, bullet points, numbered lists, asterisks, hashtags, backticks, emojis, or URLs.";
+    let system_prompt = match system_context {
+        Some(ctx) if !ctx.trim().is_empty() => {
+            let capped: String = ctx.trim().chars().take(4000).collect();
+            format!("{}\n\n{}", base_prompt, capped)
+        }
+        _ => base_prompt.to_string(),
+    };
+
+    let mut api_messages = vec![serde_json::json!({
+        "role": "system",
+        "content": system_prompt,
+    })];
+    let recent: Vec<&BrainStreamMessage> = messages
+        .iter()
+        .filter(|m| m.role != "system")
+        .rev()
+        .take(20)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    for m in &recent {
+        api_messages.push(serde_json::json!({
+            "role": m.role,
+            "content": m.content,
+        }));
+    }
+
+    let mut body = serde_json::json!({
+        "model": model,
+        "messages": api_messages,
+        "stream": true,
+        "max_tokens": 180,
+        "temperature": 0.7,
+    });
+    if model.contains("gpt-oss") {
+        body["reasoning_effort"] = serde_json::json!("low");
+    }
+
+    let client = Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|e| format!("HTTP client error: {}", e))?;
+
+    let mut req = client.post(endpoint).bearer_auth(&api_key).json(&body);
+    if extra_headers {
+        req = req
+            .header("HTTP-Referer", "https://aegis.local")
+            .header("X-Title", "A.E.G.I.S. Desktop HUD");
+    }
+
+    let mut resp = req
+        .send()
+        .await
+        .map_err(|e| format!("Brain stream request failed: {}", e))?;
+
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let err_text = resp.text().await.unwrap_or_default();
+        return Err(format!("Brain error ({}): {}", status, err_text));
+    }
+
+    let mut sse_buffer = String::new();
+    let mut full_reply = String::new();
+
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("Stream read error: {}", e))?
+    {
+        if active_request_id.load(Ordering::Relaxed) != request_id {
+            break;
+        }
+        sse_buffer.push_str(&String::from_utf8_lossy(&chunk));
+
+        while let Some(pos) = sse_buffer.find('\n') {
+            if active_request_id.load(Ordering::Relaxed) != request_id {
+                break;
+            }
+            let line = sse_buffer[..pos].trim().to_string();
+            sse_buffer = sse_buffer[pos + 1..].to_string();
+            if !line.starts_with("data:") {
+                continue;
+            }
+            let payload = line[5..].trim();
+            if payload.is_empty() || payload == "[DONE]" {
+                continue;
+            }
+            if let Ok(json) = serde_json::from_str::<serde_json::Value>(payload) {
+                if let Some(delta) = json
+                    .pointer("/choices/0/delta/content")
+                    .and_then(|v| v.as_str())
+                {
+                    if !delta.is_empty() {
+                        full_reply.push_str(delta);
+                        emit_brain_token(app, request_id, delta, false);
+                    }
+                }
+            }
+        }
+    }
+
+    if active_request_id.load(Ordering::Relaxed) == request_id {
+        emit_brain_token(app, request_id, "", true);
+        if !full_reply.trim().is_empty() {
+            if let Some(last_user) = recent.iter().rev().find(|m| m.role == "user") {
+                let db_save = db.clone();
+                let user_text = last_user.content.clone();
+                let assistant_text = full_reply.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = db_save.append_message("user", &user_text);
+                    let _ = db_save.append_message("assistant", &assistant_text);
+                })
+                .await;
+            }
+        }
+    }
+
+    Ok(full_reply)
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GeminiEphemeralToken {
+    pub token: String,
+    pub model: String,
+}
+
+pub async fn create_gemini_ephemeral_token_tauri() -> Result<GeminiEphemeralToken, String> {
+    let api_key = env::var("GEMINI_API_KEY")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "GEMINI_API_KEY is not configured in .env".to_string())?;
+
+    let now = chrono::Utc::now();
+    let expire_time = (now + chrono::Duration::minutes(30)).to_rfc3339();
+    let new_session_expire_time = (now + chrono::Duration::seconds(60)).to_rfc3339();
+
+    let client = Client::builder()
+        .timeout(Duration::from_secs(15))
+        .build()
+        .map_err(|e| format!("HTTP client error: {}", e))?;
+
+    let resp = client
+        .post("https://generativelanguage.googleapis.com/v1alpha/auth_tokens")
+        .header("x-goog-api-key", api_key.trim())
+        .json(&serde_json::json!({
+            "uses": 1,
+            "expireTime": expire_time,
+            "newSessionExpireTime": new_session_expire_time,
+        }))
+        .send()
+        .await
+        .map_err(|e| format!("Failed to mint Gemini ephemeral token: {}", e))?;
+
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let err_text = resp.text().await.unwrap_or_default();
+        return Err(format!("Gemini auth_tokens error ({}): {}", status, err_text));
+    }
+
+    let json: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("Invalid auth_tokens JSON: {}", e))?;
+    let token = json
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "No ephemeral token returned by Gemini API".to_string())?;
+
+    let model = env::var("GEMINI_LIVE_MODEL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "gemini-3.8-live".to_string());
+
+    Ok(GeminiEphemeralToken { token, model })
 }
